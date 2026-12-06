@@ -27,6 +27,7 @@ const fileInput = ref(null);
 
 // Library view state
 const search = ref('');
+const searchInput = ref(null);
 const kindFilter = ref('all'); // all | video | image
 const statusFilter = ref('all'); // all | encrypted | plain
 const album = ref(null); // null = all albums
@@ -751,7 +752,10 @@ const removeFile = (file) => {
         </div>
       </div>
       <div class="searchbar">
-        <input v-model="search" placeholder="Tìm kiếm theo tên file hoặc thư mục" @keyup.enter="watchingId && closeWatch()" />
+        <div class="search-field">
+          <input ref="searchInput" v-model="search" placeholder="Tìm kiếm theo tên file hoặc thư mục" @keyup.enter="watchingId && closeWatch()" />
+          <button v-if="search" class="search-clear" type="button" title="Xóa tìm kiếm" @click="search = ''; searchInput?.focus()"><Icon name="close" :size="20" /></button>
+        </div>
         <button class="search-btn" title="Tìm kiếm" @click="watchingId && closeWatch()"><Icon name="search" /></button>
       </div>
       <div class="top-right">
@@ -773,7 +777,7 @@ const removeFile = (file) => {
           @set-idle="setIdleMinutes"
           @logout="lock"
         />
-        <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,.mkv,.mov" @change="importFiles" />
+        <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,.heic,.heif,.mkv,.mov" @change="importFiles" />
       </div>
     </header>
 

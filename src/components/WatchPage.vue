@@ -4,6 +4,7 @@ import MediaCard from './MediaCard.vue';
 import VideoPlayer from './VideoPlayer.vue';
 import Icon from './Icon.vue';
 import { formatDate, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
+import { PRIORITY as HEIC_PRIORITY, heicBitmap, heicPreview, isHeicMime } from '../heic.js';
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -29,6 +30,45 @@ onMounted(() => document.addEventListener('click', closeMore));
 onBeforeUnmount(() => document.removeEventListener('click', closeMore));
 
 const kind = computed(() => kindOf(props.item));
+// HEIC images are decoded in a worker and drawn to a canvas (browsers other than Safari cannot show them).
+// The previous/next HEIC images are decoded ahead so stepping through photos is instant.
+const heic = computed(() => kind.value === 'image' && isHeicMime(props.item.mime));
+// While the full image decodes, its small embedded thumbnail is shown (blurred) on the same canvas.
+const heicState = ref('loading'); // 'loading' | 'preview' | 'ready' | 'error'
+const heicCanvas = ref(null);
+let heicBmp = null;
+function drawHeic() {
+  const c = heicCanvas.value, b = heicBmp;
+  if (!c || !b) return;
+  c.width = b.width; c.height = b.height;
+  c.getContext('2d').drawImage(b, 0, 0);
+}
+watch(heicCanvas, () => { try { drawHeic(); } catch { /* bitmap evicted: the decode watcher retries */ } });
+watch(() => [props.item.id, heic.value], async () => {
+  heicBmp = null;
+  if (!heic.value) return;
+  const id = props.item.id;
+  heicState.value = 'loading';
+  heicPreview(id, props.mediaUrl(props.item)).then((p) => {
+    if (!p || props.item.id !== id || heicState.value !== 'loading') return;
+    heicBmp = p;
+    heicState.value = 'preview';
+    try { drawHeic(); } catch { heicBmp = null; heicState.value = 'loading'; }
+  });
+  let bmp = await heicBitmap(id, props.mediaUrl(props.item), HEIC_PRIORITY.view);
+  if (props.item.id !== id) return;
+  heicBmp = bmp;
+  heicState.value = bmp ? 'ready' : 'error';
+  try { drawHeic(); } catch { // evicted (closed) before it was drawn: decode again
+    bmp = await heicBitmap(id, props.mediaUrl(props.item), HEIC_PRIORITY.view);
+    if (props.item.id !== id) return;
+    heicBmp = bmp;
+    try { drawHeic(); } catch { heicState.value = 'error'; }
+  }
+  for (const it of [nextItem.value, prevItem.value]) {
+    if (it && it.id !== id && kindOf(it) === 'image' && isHeicMime(it.mime)) heicBitmap(it.id, props.mediaUrl(it), HEIC_PRIORITY.prefetch);
+  }
+}, { immediate: true });
 const index = computed(() => props.items.findIndex((i) => i.id === props.item.id));
 const nextItem = computed(() => (index.value >= 0 && props.items.length > 1 ? props.items[(index.value + 1) % props.items.length] : null));
 const prevItem = computed(() => (index.value >= 0 && props.items.length > 1 ? props.items[(index.value - 1 + props.items.length) % props.items.length] : null));
@@ -72,6 +112,116 @@ const toggleFullscreen = () => {
 watch(kind, (k) => { if (k !== 'image' && isFullscreen.value) document.exitFullscreen().catch(() => {}); });
 const position = computed(() => (index.value >= 0 ? `${index.value + 1} / ${props.items.length}` : ''));
 
+// ---------- image zoom / pan (like Google Photos): wheel or pinch zooms around the pointer, drag pans ----------
+const imgEl = ref(null);
+const zoom = ref({ s: 1, x: 0, y: 0 }); // transform of the image box: translate(x, y) scale(s), origin top-left
+const zoomAnim = ref(false); // short transition for wheel/keyboard steps, none while dragging/pinching
+const MAX_ZOOM = 10;
+const zoomed = computed(() => zoom.value.s > 1.001);
+const zoomPct = computed(() => `${Math.round(zoom.value.s * 100)}%`);
+const mediaEl = () => (heic.value ? heicCanvas.value : imgEl.value);
+const resetZoom = () => { zoom.value = { s: 1, x: 0, y: 0 }; };
+watch(() => props.item.id, resetZoom);
+// Keep the picture covering the box when it is larger than the box, centred when smaller.
+function clampZoom(s, x, y) {
+  const el = mediaEl();
+  if (!el) return { s: 1, x: 0, y: 0 };
+  s = Math.min(MAX_ZOOM, Math.max(1, s));
+  if (s <= 1.001) return { s: 1, x: 0, y: 0 };
+  const W = el.offsetWidth, H = el.offsetHeight;
+  const nw = el.naturalWidth || el.width || W, nh = el.naturalHeight || el.height || H;
+  const f = Math.min(W / nw, H / nh), dw = nw * f, dh = nh * f, ox = (W - dw) / 2, oy = (H - dh) / 2;
+  const fit = (t, size, off, box) => (s * size <= box ? (box - s * size) / 2 - s * off : Math.min(-s * off, Math.max(box - s * (off + size), t)));
+  return { s, x: fit(x, dw, ox, W), y: fit(y, dh, oy, H) };
+}
+// Point (in the image box's untransformed coordinates) of a client position.
+function boxPoint(cx, cy) {
+  const el = mediaEl(), r = playerEl.value.getBoundingClientRect();
+  return { px: cx - r.left - playerEl.value.clientLeft - el.offsetLeft, py: cy - r.top - playerEl.value.clientTop - el.offsetTop };
+}
+// Zoom to scale s keeping the content under (px, py) fixed.
+function zoomAt(s, px, py) {
+  const z = zoom.value;
+  s = Math.min(MAX_ZOOM, Math.max(1, s));
+  const k = s / z.s;
+  zoom.value = clampZoom(s, px - (px - z.x) * k, py - (py - z.y) * k);
+}
+function onWheel(e) {
+  if (kind.value !== 'image' || !mediaEl() || e.target.closest('button')) return;
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaMode === 2 ? e.deltaY * 800 : e.deltaY;
+  const { px, py } = boxPoint(e.clientX, e.clientY);
+  zoomAnim.value = Math.abs(dy) >= 50; // mouse wheel notches animate; trackpad/pinch deltas are already smooth
+  zoomAt(zoom.value.s * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.002)), px, py);
+}
+function zoomStep(factor) {
+  const el = mediaEl();
+  if (!el) return;
+  zoomAnim.value = true;
+  zoomAt(zoom.value.s * factor, el.offsetWidth / 2, el.offsetHeight / 2);
+}
+// Pointer drag (pan) and two-finger pinch.
+const pointers = new Map();
+let gesture = null;
+const dragging = ref(false);
+function onPointerDown(e) {
+  if (kind.value !== 'image' || !mediaEl() || e.target.closest('button') || e.button > 0) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1 && !zoomed.value) return; // nothing to pan; let the page scroll / dblclick work
+  e.currentTarget.setPointerCapture?.(e.pointerId);
+  startGesture();
+}
+function startGesture() {
+  const pts = [...pointers.values()];
+  const z = zoom.value;
+  zoomAnim.value = false;
+  if (pts.length >= 2) {
+    const [a, b] = pts;
+    const mid = boxPoint((a.x + b.x) / 2, (a.y + b.y) / 2);
+    gesture = { pinch: true, dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid, z };
+  } else if (pts.length === 1 && zoomed.value) {
+    gesture = { pinch: false, x: pts[0].x, y: pts[0].y, z };
+  } else gesture = null;
+  dragging.value = !!gesture;
+}
+function onPointerMove(e) {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!gesture) return;
+  const pts = [...pointers.values()], g = gesture;
+  if (g.pinch && pts.length >= 2) {
+    const [a, b] = pts;
+    const mid = boxPoint((a.x + b.x) / 2, (a.y + b.y) / 2);
+    const s = Math.min(MAX_ZOOM, Math.max(1, g.z.s * Math.hypot(a.x - b.x, a.y - b.y) / g.dist));
+    const k = s / g.z.s;
+    zoom.value = clampZoom(s, mid.px - (g.mid.px - g.z.x) * k, mid.py - (g.mid.py - g.z.y) * k);
+  } else if (!g.pinch) {
+    zoom.value = clampZoom(g.z.s, g.z.x + e.clientX - g.x, g.z.y + e.clientY - g.y);
+  }
+}
+function onPointerUp(e) {
+  if (!pointers.delete(e.pointerId)) return;
+  startGesture(); // continue with the remaining finger (pinch → pan), or stop
+}
+// Double-click: reset when zoomed, otherwise toggle fullscreen as before.
+const onMediaDblclick = (e) => {
+  if (zoomed.value) { zoomAnim.value = true; resetZoom(); return; }
+  if (e.target === mediaEl()) toggleFullscreen();
+};
+// The box changes size with fullscreen / theater / window resizes: keep the view valid.
+const reclamp = () => { const z = zoom.value; if (z.s > 1) zoom.value = clampZoom(z.s, z.x, z.y); };
+watch([isFullscreen, theater], () => requestAnimationFrame(reclamp));
+const mediaStyle = computed(() => {
+  const z = zoom.value;
+  return {
+    transform: z.s === 1 ? '' : `translate(${z.x}px, ${z.y}px) scale(${z.s})`,
+    transformOrigin: '0 0',
+    transition: zoomAnim.value && !dragging.value ? 'transform .12s ease-out' : 'none',
+    cursor: zoomed.value ? (dragging.value ? 'grabbing' : 'grab') : '',
+    touchAction: zoomed.value ? 'none' : 'pan-y',
+  };
+});
+
 const sideEl = ref(null); // "Up next" list: scrolls on its own in the two-column layout
 watch(() => props.item.id, () => { window.scrollTo({ top: 0 }); if (sideEl.value) sideEl.value.scrollTop = 0; });
 
@@ -85,13 +235,17 @@ const onKey = (e) => {
     if (e.key === 'ArrowLeft' && prevItem.value) emit('open', prevItem.value);
   }
   if (kind.value === 'image' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomStep(1.5); }
+    if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomStep(1 / 1.5); }
+    if (e.key === '0') { e.preventDefault(); zoomAnim.value = true; resetZoom(); }
     if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); }
     if (e.key === 't' || e.key === 'T') { e.preventDefault(); theater.value = !theater.value; }
   }
 };
-onMounted(() => { window.addEventListener('keydown', onKey); document.addEventListener('fullscreenchange', onFullscreenChange); });
+onMounted(() => { window.addEventListener('keydown', onKey); window.addEventListener('resize', reclamp); document.addEventListener('fullscreenchange', onFullscreenChange); });
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
+  window.removeEventListener('resize', reclamp);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
   if (isFullscreen.value) document.exitFullscreen().catch(() => {});
 });
@@ -100,7 +254,15 @@ onBeforeUnmount(() => {
 <template>
   <div :class="['watch', { theater: isTheater }]">
     <div class="watch-main">
-      <div ref="playerEl" :class="['player', kind, { fs: isFullscreen }]">
+      <div
+        ref="playerEl"
+        :class="['player', kind, { fs: isFullscreen, zoomed }]"
+        @wheel="onWheel"
+        @pointerdown="onPointerDown"
+        @pointermove="onPointerMove"
+        @pointerup="onPointerUp"
+        @pointercancel="onPointerUp"
+      >
         <VideoPlayer
           v-if="kind === 'video'"
           v-model:auto-next="autoplay"
@@ -113,7 +275,10 @@ onBeforeUnmount(() => {
           @prev="prevVideo && emit('open', prevVideo)"
           @toggle-theater="theater = !theater"
         />
-        <img v-else-if="kind === 'image'" :key="item.id" :src="mediaUrl(item)" alt="" @dblclick="toggleFullscreen" />
+        <div v-else-if="heic && heicState === 'loading'" class="unsupported">Đang giải mã ảnh HEIC…</div>
+        <div v-else-if="heic && heicState === 'error'" class="unsupported">Không đọc được ảnh HEIC này.</div>
+        <canvas v-else-if="heic" ref="heicCanvas" :key="item.id" :class="{ 'heic-preview': heicState === 'preview' }":style="mediaStyle" @dblclick="onMediaDblclick"></canvas>
+        <img v-else-if="kind === 'image'" ref="imgEl" :key="item.id" :src="mediaUrl(item)" alt="" draggable="false" :style="mediaStyle" @dblclick="onMediaDblclick" />
         <div v-else class="unsupported">Không xem trước được loại file này.</div>
         <template v-if="kind === 'image' && items.length > 1">
           <button class="nav prev" title="Trước (←)" @click="emit('open', prevItem)"><Icon name="back" :size="28" /></button>
@@ -123,6 +288,9 @@ onBeforeUnmount(() => {
           <span class="img-pos">{{ position }}</span>
           <span class="img-name" v-if="isFullscreen">{{ item.name }}</span>
           <span class="spacer"></span>
+          <button class="img-btn" title="Thu nhỏ (-)" :disabled="!zoomed" @click="zoomStep(1 / 1.5)"><span class="img-zoom-sign">−</span></button>
+          <button class="img-zoom" title="Về kích thước vừa khung (0)" :disabled="!zoomed" @click="zoomAnim = true; resetZoom()">{{ zoomPct }}</button>
+          <button class="img-btn" title="Phóng to (+)" @click="zoomStep(1.5)"><span class="img-zoom-sign">+</span></button>
           <button v-if="!isFullscreen" class="img-btn" :title="theater ? 'Chế độ mặc định (t)' : 'Chế độ rạp (t)'" @click="theater = !theater">
             <Icon :name="theater ? 'theater-off' : 'theater'" :size="20" />
           </button>

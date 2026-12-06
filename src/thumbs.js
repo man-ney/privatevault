@@ -1,5 +1,7 @@
 // Thumbnails are rendered in the browser from the (decrypted) media stream and kept only in memory
 // as blob URLs. Nothing is written to disk; clearThumbs() revokes them on lock or folder change.
+import { PRIORITY, clearHeic, decodeHeic, isHeicMime } from './heic.js';
+
 const W = 480, H = 270;
 const MAX_ACTIVE = 3;
 const cache = new Map(); // id -> Promise<{ url, duration }>
@@ -77,6 +79,15 @@ async function imageThumb(src, mime) {
     if (!res.ok) return none;
     blob = await res.blob();
   } catch { return none; }
+  if (isHeicMime(mime)) {
+    // Decoded straight to a bitmap (lowest priority: an image being viewed is decoded first). Without hardware
+    // HEVC decoding, the photo's embedded thumbnail is used: decoding the full photo in WASM takes seconds.
+    let bmp;
+    try {
+      bmp = await decodeHeic(blob, PRIORITY.thumb, 2 * W, 'auto');
+      return { url: await coverBlob(bmp, bmp.width, bmp.height), duration: null, animated: false };
+    } catch { return none; } finally { bmp?.close(); }
+  }
   const animated = await isAnimated(blob, mime);
   const tmp = URL.createObjectURL(blob);
   try {
@@ -106,6 +117,7 @@ export function thumbnail(id, src, kind, mime = '') {
 
 export function clearThumbs() {
   generation++;
+  clearHeic();
   queue.length = 0;
   for (const p of cache.values()) p.then((r) => r.url && URL.revokeObjectURL(r.url));
   cache.clear();

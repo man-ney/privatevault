@@ -11,12 +11,13 @@
   },
   "dependencies": {
     "express": "^4.21.2",
+    "libheif-js": "^1.23.5",
     "vue": "^3.5.13"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
+    "@yao-pkg/pkg": "^6.5.1",
     "concurrently": "^9.1.2",
-    "vite": "^6.0.7",
-    "@yao-pkg/pkg": "^6.5.1"
+    "vite": "^6.0.7"
   }
 }

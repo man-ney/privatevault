@@ -85,7 +85,10 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .topbar { position: fixed; inset: 0 0 auto 0; height: var(--top); z-index: 40; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 16px; background: var(--bg); }
 .top-left, .top-right { display: flex; align-items: center; gap: 8px; flex: none; }
 .searchbar { flex: 0 1 640px; display: flex; min-width: 0; }
-.searchbar input { flex: 1; min-width: 0; height: 40px; background: var(--field); border: 1px solid var(--border-strong); border-right: 0; border-radius: 20px 0 0 20px; padding: 0 16px; outline: none; font-size: 15px; }
+.search-field { position: relative; flex: 1; min-width: 0; display: flex; }
+.searchbar input { flex: 1; min-width: 0; height: 40px; background: var(--field); border: 1px solid var(--border-strong); border-right: 0; border-radius: 20px 0 0 20px; padding: 0 44px 0 16px; outline: none; font-size: 15px; }
+.search-clear { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text); display: grid; place-items: center; }
+.search-clear:hover { background: var(--hover); }
 .searchbar input:focus { border-color: var(--accent); }
 .search-btn { width: 64px; height: 40px; border: 1px solid var(--border-strong); border-radius: 0 20px 20px 0; background: var(--surface-2); display: grid; place-items: center; }
 
@@ -166,8 +169,10 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 /* width: 100% keeps the player as wide as its column: without it, max-height + aspect-ratio would shrink the
    width too and leave a gap on the right. When the height is capped, the video is letterboxed inside instead. */
 .player { position: relative; width: 100%; background: #000; border-radius: var(--radius); overflow: hidden; aspect-ratio: 16 / 9; max-height: calc(100vh - 170px); display: grid; place-items: center; }
-.player video, .player img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.player video, .player img, .player canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
 .player .unsupported { color: var(--muted); }
+/* HEIC embedded thumbnail shown while the full photo decodes */
+.player canvas.heic-preview { filter: blur(4px); }
 .nav.prev, .nav.next, .player .nav { position: absolute; top: 50%; transform: translateY(-50%); width: 48px; height: 48px; padding: 0; border-radius: 50%; background: #000a; display: grid; place-items: center; opacity: .75; }
 .player .nav:hover { opacity: 1; background: #000d; }
 .player .prev { left: 12px; }
@@ -465,8 +470,13 @@ button.user-chip.open { background: var(--hover); }
 .img-bar .spacer { flex: 1; }
 .img-btn { width: 40px; height: 40px; border: 0; border-radius: 50%; background: transparent; color: #fff; display: grid; place-items: center; opacity: .9; }
 .img-btn:hover { opacity: 1; background: #ffffff22; }
-.player.image img { cursor: zoom-in; }
-.player.image.fs img { cursor: default; }
+.img-btn:disabled, .img-zoom:disabled { opacity: .4; background: transparent; cursor: default; }
+.img-zoom-sign { font-size: 22px; line-height: 1; font-weight: 500; }
+.img-zoom { min-width: 52px; height: 32px; border: 0; border-radius: 16px; background: transparent; color: #fff; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.img-zoom:not(:disabled):hover { background: #ffffff22; }
+.player.image.zoomed .img-bar { opacity: 1; }
+.player.image img, .player.image canvas { cursor: zoom-in; user-select: none; -webkit-user-drag: none; will-change: transform; }
+.player.image.fs img, .player.image.fs canvas { cursor: default; }
 /* fullscreen: the whole screen, image fitted */
 .player.fs { width: 100vw; height: 100vh; max-height: none; aspect-ratio: auto; border-radius: 0; }
 .player.fs .img-bar { opacity: 0; }
@@ -474,7 +484,7 @@ button.user-chip.open { background: var(--hover); }
 @media (hover: none) { .img-bar { opacity: 1; } }
 /* The image fills the player box exactly (not sized by a grid track), so object-fit: contain
    shows the whole picture instead of cropping portrait/large images. */
-.player.image img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.player.image img, .player.image canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 
 /* ---------- sidebar modes (like YouTube) ---------- */
 /* icon rail when the home page sidebar is collapsed */
