@@ -1,0 +1,91 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { thumbnail } from '../thumbs.js';
+import { formatDuration, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
+import Icon from './Icon.vue';
+
+const props = defineProps({
+  item: { type: Object, required: true },
+  src: { type: String, required: true },
+  compact: Boolean,
+  active: Boolean,
+  canEncrypt: Boolean,
+  selectable: Boolean, // can be ticked for "encrypt selected"
+  selected: Boolean,
+  selecting: Boolean, // selection mode: clicking the card toggles it instead of opening it
+  views: { type: Number, default: 0 }, // this user's view count
+  liked: Boolean,
+  inPlaylist: Boolean, // shown inside a playlist: offer "remove from playlist"
+});
+const emit = defineEmits(['open', 'encrypt', 'export', 'remove', 'select', 'select-start', 'save', 'unlist']);
+const onClick = (e) => {
+  if (!props.selecting) emit('open', props.item);
+  else if (props.selectable) emit('select', e);
+};
+
+const root = ref(null);
+const thumb = ref(null);
+const duration = ref(null);
+const loaded = ref(false);
+const preview = ref(false);
+const animated = ref(false); // animated GIF/WebP/PNG/AVIF: plays on hover like a video
+const menu = ref(false);
+const kind = computed(() => kindOf(props.item));
+let observer = null, hoverTimer = null;
+
+async function load() {
+  if (kind.value === 'other') { loaded.value = true; return; }
+  const r = await thumbnail(props.item.id, props.src, kind.value, props.item.mime);
+  thumb.value = r.url; duration.value = r.duration; animated.value = !!r.animated; loaded.value = true;
+}
+onMounted(() => {
+  observer = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) { observer.disconnect(); load(); }
+  }, { rootMargin: '400px' });
+  observer.observe(root.value);
+});
+onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(hoverTimer); });
+
+// Hovering a video or animated-image card (grid or "Up next" list) plays a muted preview after a short delay.
+const enter = () => { if (kind.value === 'video' || animated.value) hoverTimer = setTimeout(() => { preview.value = true; }, 600); };
+const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.value = false; };
+</script>
+
+<template>
+  <article ref="root" :class="['card', { compact, active, selecting, selected, dim: selecting && !selectable }]" @click="onClick" @mouseenter="enter" @mouseleave="leave">
+    <div class="thumb">
+      <button v-if="selectable && selecting && !compact" :class="['select-box', { on: selected }]" :title="selected ? 'Bỏ chọn' : 'Chọn'" @click.stop="emit('select', $event)"><Icon name="check" :size="15" /></button>
+      <img v-if="thumb" :src="thumb" alt="" draggable="false" />
+      <div v-else :class="['thumb-ph', { shimmer: !loaded }]"><Icon v-if="loaded" :name="kind === 'video' ? 'video' : 'image'" :size="compact ? 22 : 30" /></div>
+      <img v-if="preview && animated" class="preview" :src="src" alt="" draggable="false" />
+      <video v-else-if="preview" class="preview" :src="src" muted autoplay loop playsinline></video>
+      <span v-if="duration" class="duration">{{ formatDuration(duration) }}</span>
+      <span v-else-if="animated" class="duration">{{ item.mime === 'image/gif' ? 'GIF' : 'ẢNH ĐỘNG' }}</span>
+      <span v-else-if="kind === 'image' && !compact" class="duration">ẢNH</span>
+      <span v-if="item.encrypted" class="lock-badge" title="Đã mã hóa"><Icon name="lock" :size="14" /></span>
+    </div>
+    <div class="card-body">
+      <div class="card-text">
+        <div class="card-title" :title="item.name">{{ item.name }}</div>
+        <div class="card-meta">{{ item.album || 'Thư mục gốc' }}</div>
+        <div class="card-meta">
+          <!-- Like YouTube: "1,2 N lượt xem • 3 ngày trước"; the file size is in the tooltip -->
+          <span :title="formatSize(item.size)">{{ formatViews(views) }}</span> • {{ timeAgo(item.date) }}
+          <Icon v-if="liked" name="heart" :size="13" class="liked-mark" />
+        </div>
+      </div>
+      <!-- ⋮ menu sits to the right of the title, like YouTube -->
+      <div v-if="!selecting" class="card-actions">
+        <button :class="['card-menu', { open: menu }]" title="Tùy chọn" @click.stop="menu = !menu"><Icon name="more" :size="20" /></button>
+        <div v-if="menu" class="menu-pop" @click.stop>
+          <button @click="menu = false; emit('save', item)"><Icon name="playlist" :size="16" /> Lưu vào playlist</button>
+          <button v-if="inPlaylist" @click="menu = false; emit('unlist', item)"><Icon name="close" :size="16" /> Xóa khỏi playlist này</button>
+          <button v-if="selectable" @click="menu = false; emit('select-start', item)"><Icon name="select" :size="16" /> Chọn</button>
+          <button v-if="!item.encrypted" @click="menu = false; emit('encrypt', item)"><Icon name="lock" :size="16" /> Mã hóa file này</button>
+          <button v-if="item.encrypted" @click="menu = false; emit('export', item)"><Icon name="download" :size="16" /> Xuất ra file thường</button>
+          <button v-if="item.encrypted" @click="menu = false; emit('remove', item)"><Icon name="trash" :size="16" /> Xóa file mã hóa</button>
+        </div>
+      </div>
+    </div>
+  </article>
+</template>

@@ -1,0 +1,22 @@
+{
+  "name": "privatevault",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"vite --host 127.0.0.1\" \"node server/index.cjs --dev\"",
+    "build": "vite build",
+    "start": "node server/index.cjs",
+    "build:win": "npm run build && pkg launcher.cjs --targets node22-win-x64 --output release/PrivateVault.exe --assets \"dist/**/*\""
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "concurrently": "^9.1.2",
+    "vite": "^6.0.7",
+    "@yao-pkg/pkg": "^6.5.1"
+  }
+}
