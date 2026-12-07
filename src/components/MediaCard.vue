@@ -31,20 +31,28 @@ const preview = ref(false);
 const animated = ref(false); // animated GIF/WebP/PNG/AVIF: plays on hover like a video
 const menu = ref(false);
 const kind = computed(() => kindOf(props.item));
-let observer = null, hoverTimer = null;
+let observer = null, hoverTimer = null, request = null, onScreen = false, unmounted = false;
 
 async function load() {
   if (kind.value === 'other') { loaded.value = true; return; }
-  const r = await thumbnail(props.item.id, props.src, kind.value, props.item.mime);
+  // Requested right away (filled in the background); the observer tells the queue whether this card is on screen,
+  // so cards in view are served first.
+  request = thumbnail(props.item.id, props.src, kind.value, props.item.mime, () => onScreen, (url) => {
+    if (!unmounted) { thumb.value = url; loaded.value = true; }
+  });
+  const r = await request.promise;
+  if (unmounted || r.cancelled) return;
   thumb.value = r.url; duration.value = r.duration; animated.value = !!r.animated; loaded.value = true;
+  observer?.disconnect();
 }
 onMounted(() => {
   observer = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) { observer.disconnect(); load(); }
+    onScreen = entries[entries.length - 1].isIntersecting;
   }, { rootMargin: '400px' });
   observer.observe(root.value);
+  load();
 });
-onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(hoverTimer); });
+onBeforeUnmount(() => { unmounted = true; observer?.disconnect(); request?.release(); clearTimeout(hoverTimer); });
 
 // Hovering a video or animated-image card (grid or "Up next" list) plays a muted preview after a short delay.
 const enter = () => { if (kind.value === 'video' || animated.value) hoverTimer = setTimeout(() => { preview.value = true; }, 600); };
@@ -56,12 +64,13 @@ const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.valu
     <div class="thumb">
       <button v-if="selectable && selecting && !compact" :class="['select-box', { on: selected }]" :title="selected ? 'Bỏ chọn' : 'Chọn'" @click.stop="emit('select', $event)"><Icon name="check" :size="15" /></button>
       <img v-if="thumb" :src="thumb" alt="" draggable="false" />
-      <div v-else :class="['thumb-ph', { shimmer: !loaded }]"><Icon v-if="loaded" :name="kind === 'video' ? 'video' : 'image'" :size="compact ? 22 : 30" /></div>
+      <div v-else :class="['thumb-ph', { shimmer: !loaded }]"><Icon v-if="loaded" :name="kind === 'video' ? 'video' : kind === 'audio' ? 'music' : 'image'" :size="compact ? 22 : 30" /></div>
       <img v-if="preview && animated" class="preview" :src="src" alt="" draggable="false" />
       <video v-else-if="preview" class="preview" :src="src" muted autoplay loop playsinline></video>
       <span v-if="duration" class="duration">{{ formatDuration(duration) }}</span>
       <span v-else-if="animated" class="duration">{{ item.mime === 'image/gif' ? 'GIF' : 'ẢNH ĐỘNG' }}</span>
       <span v-else-if="kind === 'image' && !compact" class="duration">ẢNH</span>
+      <span v-else-if="kind === 'audio' && loaded" class="duration">ÂM THANH</span>
       <span v-if="item.encrypted" class="lock-badge" title="Đã mã hóa"><Icon name="lock" :size="14" /></span>
     </div>
     <div class="card-body">

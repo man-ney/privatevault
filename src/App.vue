@@ -28,7 +28,7 @@ const fileInput = ref(null);
 // Library view state
 const search = ref('');
 const searchInput = ref(null);
-const kindFilter = ref('all'); // all | video | image
+const kindFilter = ref('all'); // all | video | image | audio
 const statusFilter = ref('all'); // all | encrypted | plain
 const album = ref(null); // null = all albums
 // Chip filter built from the user's own data: all | liked | recent | unwatched | popular | pl:<playlist id>
@@ -37,6 +37,13 @@ const me = ref({ likes: {}, views: {}, playlists: [] }); // this user's likes/vi
 const playlistDialog = ref(null); // { item } while choosing playlists for an item
 const newPlaylistName = ref('');
 const sort = ref('newest');
+// Group the home grid under date headers (Today, Yesterday, ...), like File Explorer. Remembered per browser.
+// Group the home grid under headers: 'none' | 'date' (Today, Yesterday, ... like File Explorer) | 'folder'.
+// Remembered per browser.
+const groupBy = ref((() => {
+  try { const v = localStorage.getItem('pv-group'); return ['date', 'folder'].includes(v) ? v : 'none'; } catch { return 'none'; }
+})());
+watch(groupBy, (v) => { try { localStorage.setItem('pv-group', v); } catch { /* storage unavailable */ } });
 const watchingId = ref(null);
 // ---------- sidebar, like YouTube ----------
 // Home on a wide screen: docked full sidebar, or (collapsed) a narrow icon rail.
@@ -83,10 +90,10 @@ const jobPercent = computed(() => {
 
 // ---------- derived lists ----------
 const counts = computed(() => {
-  const c = { all: files.value.length, video: 0, image: 0, encrypted: 0, plain: 0 };
+  const c = { all: files.value.length, video: 0, image: 0, audio: 0, encrypted: 0, plain: 0 };
   for (const f of files.value) {
     const k = kindOf(f);
-    if (k === 'video') c.video++; else if (k === 'image') c.image++;
+    if (k in c && k !== 'all') c[k]++;
     if (f.encrypted) c.encrypted++; else c.plain++;
   }
   return c;
@@ -197,16 +204,85 @@ const sorters = {
   oldest: (a, b) => a.date.localeCompare(b.date),
   name: (a, b) => a.name.localeCompare(b.name, 'vi', { numeric: true }),
   size: (a, b) => b.size - a.size,
+  // Stable shuffle: each file gets a pseudo-random key from (id, seed), so the
+  // order doesn't jump around on re-render; reshuffling just changes the seed.
+  random: (a, b) => shuffleKey(a.id) - shuffleKey(b.id),
 };
+const shuffleSeed = ref(Math.random() * 2 ** 32 >>> 0);
+function shuffleKey(id) {
+  let h = shuffleSeed.value ^ 0x9e3779b9;
+  const s = String(id);
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x5bd1e995);
+  h ^= h >>> 15; h = Math.imul(h, 0x27d4eb2d); h ^= h >>> 13;
+  return h >>> 0;
+}
+const reshuffle = () => { shuffleSeed.value = Math.random() * 2 ** 32 >>> 0; };
+watch(sort, (s) => { if (s === 'random') reshuffle(); });
 const visibleFiles = computed(() => {
   const q = search.value.trim().toLowerCase();
-  return files.value
+  const list = files.value
     .filter((f) => (kindFilter.value === 'all' || kindOf(f) === kindFilter.value)
       && (statusFilter.value === 'all' || (statusFilter.value === 'encrypted') === f.encrypted)
       && inAlbum(f.album, album.value)
       && inCollection(f)
       && (!q || f.name.toLowerCase().includes(q) || f.album.toLowerCase().includes(q)))
     .sort(collectionOrder.value || sorters[sort.value]);
+  if (!grouping.value) return list;
+  // Groups are ordered first; inside a group the chosen sort applies. visibleFiles keeps that display
+  // order, so shift-click ranges and prev/next follow what is on screen.
+  const now = new Date();
+  const key = new Map(list.map((f) => [f.id, groupOf(f, now).order]));
+  const cmp = grouping.value === 'date'
+    ? ((d) => (a, b) => d * (a - b))(sort.value === 'oldest' ? 1 : -1) // newest first; "Cũ nhất": oldest first
+    : (a, b) => (a === b ? 0 : !a ? -1 : !b ? 1 : a.localeCompare(b, 'vi', { numeric: true })); // root, then A–Z
+  return list.sort((a, b) => cmp(key.get(a.id), key.get(b.id)));
+});
+const grouping = computed(() => (collectionOrder.value || groupBy.value === 'none' ? null : groupBy.value));
+// { id, label, order } of the group a file falls in for the current grouping.
+function groupOf(file, now) {
+  if (grouping.value === 'folder') {
+    return { id: `f:${file.album}`, label: file.album ? file.album.split('/').join(' / ') : 'Thư mục gốc', order: file.album };
+  }
+  const g = timeGroup(file.date, now);
+  return { id: `d:${g.start}`, label: g.label, order: g.start };
+}
+
+// File Explorer-style date buckets: recent ones relative to today (weeks start on Monday),
+// then each earlier month of this year, then whole years.
+function timeGroup(iso, now) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { start: -8.64e15, label: 'Không rõ ngày' };
+  const day = (y, m, dd) => new Date(y, m, dd).getTime();
+  const Y = now.getFullYear(), M = now.getMonth(), D = now.getDate();
+  const today = day(Y, M, D), yesterday = day(Y, M, D - 1);
+  const weekStart = day(Y, M, D - ((now.getDay() + 6) % 7)), lastWeek = day(Y, M, D - ((now.getDay() + 6) % 7) - 7);
+  const monthStart = day(Y, M, 1), lastMonth = day(Y, M - 1, 1);
+  const t = d.getTime();
+  if (t >= today) return { start: today, label: 'Hôm nay' };
+  if (t >= yesterday) return { start: yesterday, label: 'Hôm qua' };
+  if (t >= weekStart) return { start: weekStart, label: 'Đầu tuần này' };
+  if (t >= lastWeek) return { start: lastWeek, label: 'Tuần trước' };
+  if (t >= monthStart) return { start: monthStart, label: 'Đầu tháng này' };
+  if (t >= lastMonth) return { start: lastMonth, label: 'Tháng trước' };
+  if (d.getFullYear() === Y) return { start: day(Y, d.getMonth(), 1), label: `Tháng ${d.getMonth() + 1}` };
+  return { start: day(d.getFullYear(), 0, 1), label: `Năm ${d.getFullYear()}` };
+}
+// The grid as rows: a full-width header before each group, then its cards. Cards keep their id keys, so
+// toggling grouping only moves them instead of re-creating them (and re-loading their thumbnails).
+const gridRows = computed(() => {
+  if (!grouping.value) return visibleFiles.value.map((file) => ({ key: file.id, file }));
+  const rows = [], now = new Date();
+  let current = null;
+  for (const file of visibleFiles.value) {
+    const g = groupOf(file, now);
+    if (!current || current.id !== g.id) {
+      current = { key: `group:${g.id}`, header: g.label, id: g.id, count: 0 };
+      rows.push(current);
+    }
+    current.count++;
+    rows.push({ key: file.id, file });
+  }
+  return rows;
 });
 const watching = computed(() => files.value.find((f) => f.id === watchingId.value) || null);
 
@@ -786,6 +862,7 @@ const removeFile = (file) => {
       <button :class="['rail-item', { on: kindFilter === 'all' && statusFilter === 'all' && album === null }]" @click="selectNav(() => { kindFilter = 'all'; statusFilter = 'all'; album = null; })"><Icon name="home" /><span>Tất cả</span></button>
       <button :class="['rail-item', { on: kindFilter === 'video' }]" @click="selectNav(() => { kindFilter = 'video'; })"><Icon name="video" /><span>Video</span></button>
       <button :class="['rail-item', { on: kindFilter === 'image' }]" @click="selectNav(() => { kindFilter = 'image'; })"><Icon name="image" /><span>Ảnh</span></button>
+      <button :class="['rail-item', { on: kindFilter === 'audio' }]" @click="selectNav(() => { kindFilter = 'audio'; })"><Icon name="music" /><span>Âm thanh</span></button>
       <button v-if="hasPassword" :class="['rail-item', { on: statusFilter === 'encrypted' }]" @click="selectNav(() => { statusFilter = statusFilter === 'encrypted' ? 'all' : 'encrypted'; })"><Icon name="lock" /><span>Mã hóa</span></button>
       <button :class="['rail-item', { on: album !== null }]" title="Cây thư mục" @click="drawerOpen = true; sideMode === 'rail' && (sidebarOpen = true)"><Icon name="folder" /><span>Thư mục</span></button>
     </nav>
@@ -803,14 +880,21 @@ const removeFile = (file) => {
         <button :class="['nav', { on: kindFilter === 'all' && statusFilter === 'all' && album === null }]" @click="selectNav(() => { kindFilter = 'all'; statusFilter = 'all'; album = null; })"><Icon name="home" /> <span>Tất cả</span> <b>{{ counts.all }}</b></button>
         <button :class="['nav', { on: kindFilter === 'video' }]" @click="selectNav(() => { kindFilter = 'video'; })"><Icon name="video" /> <span>Video</span> <b>{{ counts.video }}</b></button>
         <button :class="['nav', { on: kindFilter === 'image' }]" @click="selectNav(() => { kindFilter = 'image'; })"><Icon name="image" /> <span>Ảnh</span> <b>{{ counts.image }}</b></button>
+        <button :class="['nav', { on: kindFilter === 'audio' }]" @click="selectNav(() => { kindFilter = 'audio'; })"><Icon name="music" /> <span>Âm thanh</span> <b>{{ counts.audio }}</b></button>
       </nav>
       <template v-if="hasPassword">
         <hr />
-        <div class="nav-title">Trạng thái</div>
-        <nav>
-          <button :class="['nav', { on: statusFilter === 'encrypted' }]" @click="selectNav(() => { statusFilter = statusFilter === 'encrypted' ? 'all' : 'encrypted'; })"><Icon name="lock" /> <span>Đã mã hóa</span> <b>{{ counts.encrypted }}</b></button>
-          <button :class="['nav', { on: statusFilter === 'plain' }]" @click="selectNav(() => { statusFilter = statusFilter === 'plain' ? 'all' : 'plain'; })"><Icon name="unlock" /> <span>Chưa mã hóa</span> <b>{{ counts.plain }}</b></button>
-        </nav>
+        <!-- Compact encryption status: one bar; each segment still toggles its filter -->
+        <div class="enc-status" :title="`Đã mã hóa ${counts.encrypted} · Chưa mã hóa ${counts.plain}`">
+          <div class="enc-head">
+            <span><Icon name="lock" :size="13" /></span>
+            <b>{{ counts.encrypted }}/{{ counts.encrypted + counts.plain }}</b>
+          </div>
+          <div class="enc-bar">
+            <button v-if="counts.encrypted" :class="['enc-seg', 'done', { on: statusFilter === 'encrypted' }]" :style="{ flexGrow: counts.encrypted }" aria-label="Lọc file đã mã hóa" @click="selectNav(() => { statusFilter = statusFilter === 'encrypted' ? 'all' : 'encrypted'; })"></button>
+            <button v-if="counts.plain" :class="['enc-seg', 'todo', { on: statusFilter === 'plain' }]" :style="{ flexGrow: counts.plain }" aria-label="Lọc file chưa mã hóa" @click="selectNav(() => { statusFilter = statusFilter === 'plain' ? 'all' : 'plain'; })"></button>
+          </div>
+        </div>
       </template>
       <hr />
       <!-- Folder actions sit in the section header, which stays visible while a long tree scrolls -->
@@ -842,6 +926,7 @@ const removeFile = (file) => {
         v-if="watching"
         :item="watching"
         :items="visibleFiles.length && visibleFiles.some((f) => f.id === watching.id) ? visibleFiles : files"
+        :all="files"
         :media-url="mediaUrl"
         :can-encrypt="hasPassword"
         :me="me"
@@ -895,6 +980,13 @@ const removeFile = (file) => {
             <option value="oldest">Cũ nhất</option>
             <option value="name">Tên A–Z</option>
             <option value="size">Dung lượng lớn</option>
+            <option value="random">Ngẫu nhiên</option>
+          </select>
+          <button v-if="!collectionOrder && sort === 'random'" class="icon-btn small" title="Trộn lại" @click="reshuffle"><Icon name="refresh" :size="16" /></button>
+          <select v-if="!collectionOrder" v-model="groupBy" class="sort sort-group" title="Nhóm">
+            <option value="none">Không nhóm</option>
+            <option value="date">Nhóm theo ngày</option>
+            <option value="folder">Nhóm theo thư mục</option>
           </select>
         </div>
 
@@ -911,9 +1003,10 @@ const removeFile = (file) => {
           <button v-if="!files.length && hasPassword" class="btn primary" @click="chooseFiles"><Icon name="plus" :size="16" /> Thêm file</button>
         </div>
         <div v-else class="grid">
+          <template v-for="{ key, header, count, file } in gridRows" :key="key">
+          <h3 v-if="header" class="grid-group">{{ header }} <small>{{ count }}</small></h3>
           <MediaCard
-            v-for="file in visibleFiles"
-            :key="file.id"
+            v-else
             :item="file"
             :src="mediaUrl(file)"
             :can-encrypt="hasPassword"
@@ -932,6 +1025,7 @@ const removeFile = (file) => {
             @unlist="removeFromPlaylist"
             @remove="removeFile"
           />
+          </template>
         </div>
       </template>
     </main>

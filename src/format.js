@@ -1,4 +1,7 @@
-export const kindOf = (f) => (f?.mime?.startsWith('video/') ? 'video' : f?.mime?.startsWith('image/') ? 'image' : 'other');
+export const kindOf = (f) => {
+  const m = f?.mime || '';
+  return m.startsWith('video/') ? 'video' : m.startsWith('image/') ? 'image' : m.startsWith('audio/') ? 'audio' : 'other';
+};
 
 export function formatSize(bytes) {
   if (!bytes) return '0 B';

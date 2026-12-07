@@ -9,6 +9,7 @@ const props = defineProps({
   hasPrev: Boolean,
   autoNext: Boolean,
   theater: Boolean,
+  audio: Boolean, // an audio file: the picture area shows a music icon and the title
 });
 const emit = defineEmits(['next', 'prev', 'update:autoNext', 'toggle-theater']);
 
@@ -55,9 +56,8 @@ const settings = ref(null); // null | 'main' | 'speed'
 const hover = ref(null); // { x, width, time }
 const dragging = ref(null); // seconds, while dragging the scrubber
 const flash = ref(null); // { icon?, text?, key }
-const countdown = ref(0);
 const pipSupported = typeof document !== 'undefined' && document.pictureInPictureEnabled;
-let hideTimer = null, flashTimer = null, countdownTimer = null;
+let hideTimer = null, flashTimer = null;
 
 const shown = computed(() => (dragging.value !== null ? dragging.value : current.value));
 const pct = (t) => (duration.value ? Math.min(100, Math.max(0, (t / duration.value) * 100)) : 0);
@@ -67,7 +67,11 @@ const volumeModel = computed({
   set: (v) => { volume.value = v; muted.value = v === 0; },
 });
 const showUI = computed(() => controlsVisible.value || !playing.value || !!settings.value || dragging.value !== null);
-const tipLeft = computed(() => (hover.value ? Math.min(Math.max(hover.value.x, 28), hover.value.width - 28) : 0));
+const tipLeft = computed(() => {
+  if (!hover.value) return 0;
+  const half = previewOn.value ? previewSize.value.w / 2 + 3 : 28;
+  return Math.min(Math.max(hover.value.x, half), hover.value.width - half);
+});
 const rateLabel = (r) => (r === 1 ? 'Chuẩn' : String(r));
 
 watch(volume, (v) => { if (video.value) video.value.volume = v; store.set('pv-volume', v); });
@@ -75,12 +79,12 @@ watch(muted, (v) => { if (video.value) video.value.muted = v; store.set('pv-mute
 watch(rate, (v) => { if (video.value) { video.value.playbackRate = v; video.value.defaultPlaybackRate = v; } store.set('pv-rate', v); });
 watch(loop, (v) => { if (video.value) video.value.loop = v; });
 watch(() => props.src, () => {
-  cancelCountdown();
   wantAutoplay = true;
   // Switching videos is a user action (or follows one): try again with the user's own mute setting.
   if (autoMuted.value) { autoMuted.value = false; if (video.value) video.value.muted = muted.value; }
   ended.value = false; errorMsg.value = ''; loading.value = true;
   current.value = 0; duration.value = 0; bufferedEnd.value = 0; dragging.value = null; hover.value = null;
+  resetPreview();
   updateMediaSession();
 });
 watch(() => [props.hasNext, props.hasPrev, props.title], updateMediaSession);
@@ -131,11 +135,11 @@ function updateBuffered() {
   for (let i = 0; i < b.length; i++) if (b.start(i) <= v.currentTime + 0.5) end = Math.max(end, b.end(i));
   bufferedEnd.value = end;
 }
-const onPlay = () => { playing.value = true; ended.value = false; cancelCountdown(); poke(); };
+const onPlay = () => { playing.value = true; ended.value = false; poke(); };
 const onPause = () => { playing.value = false; controlsVisible.value = true; };
 const onEnded = () => {
   playing.value = false; ended.value = true; controlsVisible.value = true;
-  if (props.autoNext && props.hasNext) startCountdown();
+  if (props.autoNext && props.hasNext) emit('next'); // auto-play: go straight to the next video
 };
 const onError = () => {
   loading.value = false;
@@ -206,16 +210,6 @@ async function togglePip() {
 }
 const onFullscreenChange = () => { fullscreen.value = document.fullscreenElement === wrap.value; };
 
-// ---------- autoplay-next countdown ----------
-function startCountdown() {
-  cancelCountdown();
-  countdown.value = 5;
-  countdownTimer = setInterval(() => {
-    countdown.value--;
-    if (countdown.value <= 0) { cancelCountdown(); emit('next'); }
-  }, 1000);
-}
-function cancelCountdown() { clearInterval(countdownTimer); countdownTimer = null; countdown.value = 0; }
 
 // ---------- controls visibility ----------
 function poke() {
@@ -241,6 +235,7 @@ function onBarMove(e) {
   const r = bar.value.getBoundingClientRect();
   hover.value = { x: Math.min(Math.max(e.clientX - r.left, 0), r.width), width: r.width, time: timeAt(e.clientX) };
   if (dragging.value !== null) dragging.value = hover.value.time;
+  requestPreview(hover.value.time);
 }
 function onBarDown(e) {
   if (!duration.value || e.button !== 0) return;
@@ -254,6 +249,107 @@ function onBarUp() {
   dragging.value = null;
 }
 const onBarLeave = () => { if (dragging.value === null) hover.value = null; };
+
+// ---------- scrubber preview ----------
+// A second, hidden <video> on the same stream is seeked to the hovered time and its frame is shown above the
+// time tip. Times are rounded to buckets (about 200 per video) so frames can be reused; frames are kept in memory
+// only (never written to disk) and dropped when the video changes or the player closes.
+// Only one seek runs at a time; while it runs, only the latest hovered bucket is remembered.
+const PREVIEW_BOX = { w: 160, h: 120 }; // the frame is fitted inside this box
+const MAX_FRAMES = 300;
+const previewCanvas = ref(null);
+const previewSize = ref({ w: 160, h: 90 });
+const previewHas = ref(false); // the canvas holds a frame of this video
+const previewFailed = ref(false);
+const previewOn = computed(() => !props.audio && !previewFailed.value && previewHas.value);
+const frames = new Map(); // bucket -> ImageBitmap (Map order = least recently used first)
+let pv = null, pvBusy = false, pvWant = null, pvTimer = null, pvGen = 0;
+
+const bucketStep = () => Math.max(1, duration.value / 200);
+const bucketOf = (t) => Math.round(t / bucketStep());
+
+function drawPreview(bmp) {
+  const c = previewCanvas.value;
+  if (!c) return;
+  if (c.width !== bmp.width || c.height !== bmp.height) { c.width = bmp.width; c.height = bmp.height; }
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  previewHas.value = true;
+}
+
+function requestPreview(t) {
+  if (props.audio || previewFailed.value || !duration.value) return;
+  const b = bucketOf(t);
+  const hit = frames.get(b);
+  if (hit) {
+    frames.delete(b); frames.set(b, hit); // mark as recently used
+    drawPreview(hit);
+    return;
+  }
+  pvWant = b; // the canvas keeps the previous frame until this one is ready
+  pumpPreview();
+}
+
+function ensurePreviewVideo() {
+  if (pv) return pv;
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'metadata';
+  // Events of a video already replaced by resetPreview() are ignored.
+  v.addEventListener('loadedmetadata', () => { if (pv === v) pumpPreview(); });
+  v.addEventListener('seeked', () => { if (pv === v) onPreviewSeeked(); });
+  v.addEventListener('error', () => { if (pv === v) { previewFailed.value = true; finishSeek(); } });
+  v.src = props.src;
+  return (pv = v);
+}
+
+function pumpPreview() {
+  if (pvBusy || pvWant === null) return;
+  const v = ensurePreviewVideo();
+  if (v.readyState < 1) return; // loadedmetadata calls back
+  const b = pvWant;
+  pvWant = null;
+  if (frames.has(b)) { if (hover.value && bucketOf(hover.value.time) === b) drawPreview(frames.get(b)); return pumpPreview(); }
+  pvBusy = true;
+  v.dataset.bucket = b;
+  pvTimer = setTimeout(finishSeek, 8000); // a stuck seek must not block later previews
+  v.currentTime = Math.min(b * bucketStep(), Math.max(0, (Number.isFinite(v.duration) ? v.duration : duration.value) - 0.1));
+}
+
+async function onPreviewSeeked() {
+  const v = pv, gen = pvGen, b = Number(v.dataset.bucket);
+  if (!pvBusy) return;
+  try {
+    if (v.videoWidth) {
+      const s = Math.min(PREVIEW_BOX.w / v.videoWidth, PREVIEW_BOX.h / v.videoHeight);
+      const w = Math.max(2, Math.round(v.videoWidth * s)), h = Math.max(2, Math.round(v.videoHeight * s));
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(v, 0, 0, w, h);
+      const bmp = await createImageBitmap(c);
+      if (gen !== pvGen) { bmp.close(); return; }
+      previewSize.value = { w, h };
+      frames.set(b, bmp);
+      if (frames.size > MAX_FRAMES) { const [k, old] = frames.entries().next().value; frames.delete(k); old.close(); }
+      if (hover.value && bucketOf(hover.value.time) === b) drawPreview(bmp);
+    }
+  } catch { /* no frame */ }
+  if (gen === pvGen) finishSeek();
+}
+
+function finishSeek() {
+  clearTimeout(pvTimer);
+  pvBusy = false;
+  pumpPreview();
+}
+
+function resetPreview() {
+  pvGen++;
+  clearTimeout(pvTimer);
+  pvBusy = false; pvWant = null;
+  if (pv) { pv.removeAttribute('src'); pv.load(); pv = null; }
+  for (const bmp of frames.values()) bmp.close();
+  frames.clear();
+  previewHas.value = false; previewFailed.value = false;
+}
 
 // ---------- keyboard (YouTube-style shortcuts) ----------
 function onKey(e) {
@@ -317,7 +413,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
   document.removeEventListener('click', closeSettings);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
-  clearTimeout(hideTimer); clearTimeout(flashTimer); cancelCountdown();
+  clearTimeout(hideTimer); clearTimeout(flashTimer);
+  resetPreview();
   if (document.pictureInPictureElement === video.value) document.exitPictureInPicture().catch(() => {});
   if ('mediaSession' in navigator) {
     try {
@@ -352,6 +449,12 @@ onBeforeUnmount(() => {
       @ratechange="rate = video.playbackRate"
     ></video>
 
+    <div v-if="audio" class="vp-audio">
+      <svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm12-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" />
+      </svg>
+      <span>{{ title }}</span>
+    </div>
     <div class="vp-surface" @click="onSurfaceClick" @dblclick="toggleFullscreen"></div>
     <div v-if="loading && !errorMsg && !ended" class="vp-spinner"></div>
     <button v-if="autoMuted" class="vp-unmute" @click.stop="unmuteAuto">
@@ -362,13 +465,6 @@ onBeforeUnmount(() => {
       <span v-if="flash.text">{{ flash.text }}</span>
     </div>
     <div v-if="errorMsg" class="vp-error">{{ errorMsg }}</div>
-    <div v-if="countdown" class="vp-upnext">
-      <p>Video tiếp theo sau <b>{{ countdown }}</b> giây</p>
-      <div>
-        <button class="vp-pill" @click="cancelCountdown">Hủy</button>
-        <button class="vp-pill primary" @click="cancelCountdown(); emit('next')">Phát ngay</button>
-      </div>
-    </div>
 
     <div class="vp-gradient"></div>
     <div class="vp-controls" @click="releaseFocus">
@@ -391,7 +487,10 @@ onBeforeUnmount(() => {
           <div class="vp-played" :style="{ width: pct(shown) + '%' }"></div>
         </div>
         <div class="vp-knob" :style="{ left: pct(shown) + '%' }"></div>
-        <div v-if="hover" class="vp-tip" :style="{ left: tipLeft + 'px' }">{{ formatDuration(hover.time) }}</div>
+        <div v-show="hover" :class="['vp-tip', { 'vp-tip-pic': previewOn }]" :style="{ left: tipLeft + 'px' }">
+          <canvas v-show="previewOn" ref="previewCanvas" class="vp-preview" :style="{ width: previewSize.w + 'px', height: previewSize.h + 'px' }"></canvas>
+          <span>{{ hover ? formatDuration(hover.time) : '' }}</span>
+        </div>
       </div>
 
       <div class="vp-row">

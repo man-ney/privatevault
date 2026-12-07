@@ -9,6 +9,7 @@ import { PRIORITY as HEIC_PRIORITY, heicBitmap, heicPreview, isHeicMime } from '
 const props = defineProps({
   item: { type: Object, required: true },
   items: { type: Array, required: true },
+  all: { type: Array, default: () => [] }, // every file of the library, for suggestions after `items`
   mediaUrl: { type: Function, required: true },
   canEncrypt: Boolean,
   me: { type: Object, default: null }, // logged-in user's { likes, views, playlists }; null when not logged in
@@ -72,23 +73,56 @@ watch(() => [props.item.id, heic.value], async () => {
 const index = computed(() => props.items.findIndex((i) => i.id === props.item.id));
 const nextItem = computed(() => (index.value >= 0 && props.items.length > 1 ? props.items[(index.value + 1) % props.items.length] : null));
 const prevItem = computed(() => (index.value >= 0 && props.items.length > 1 ? props.items[(index.value - 1 + props.items.length) % props.items.length] : null));
-// For the video player, next/previous skip over images (like a video playlist).
+// For the player, next/previous stay on the same kind (video -> video, audio -> audio), like a playlist.
 const findVideo = (step) => {
-  const list = props.items, n = list.length, i = index.value;
+  const list = props.items, n = list.length, i = index.value, want = kind.value === 'audio' ? 'audio' : 'video';
   if (i < 0) return null;
   for (let k = 1; k < n; k++) {
     const it = list[(i + step * k + n * k) % n];
-    if (kindOf(it) === 'video') return it;
+    if (kindOf(it) === want) return it;
   }
   return null;
 };
+const playable = computed(() => kind.value === 'video' || kind.value === 'audio');
 const nextVideo = computed(() => findVideo(1));
 const prevVideo = computed(() => findVideo(-1));
-const upNext = computed(() => {
+// "Up next": the rest of the current list in its order (wrapping around), then other files of the library as
+// suggestions (same folder first, then the library's order, i.e. newest first). Shown in pages of UP_NEXT_PAGE
+// that grow as the end of the list scrolls into view.
+const UP_NEXT_PAGE = 30;
+const upNextAll = computed(() => {
   const i = index.value, list = props.items;
-  if (i < 0) return list.slice(0, 30);
-  return [...list.slice(i + 1), ...list.slice(0, i)].slice(0, 30);
+  const rest = i < 0 ? list.filter((f) => f.id !== props.item.id) : [...list.slice(i + 1), ...list.slice(0, i)];
+  const inList = new Set(list.map((f) => f.id));
+  inList.add(props.item.id);
+  const others = props.all.filter((f) => !inList.has(f.id));
+  const album = props.item.album;
+  const suggestions = [...others.filter((f) => f.album === album), ...others.filter((f) => f.album !== album)];
+  return { rest, suggestions };
 });
+const upNextLimit = ref(UP_NEXT_PAGE);
+watch(() => props.item.id, () => { upNextLimit.value = UP_NEXT_PAGE; });
+const upNext = computed(() => {
+  const { rest, suggestions } = upNextAll.value;
+  const n = upNextLimit.value;
+  return { rest: rest.slice(0, n), suggestions: suggestions.slice(0, Math.max(0, n - rest.length)) };
+});
+const upNextMore = computed(() => upNextLimit.value < upNextAll.value.rest.length + upNextAll.value.suggestions.length);
+const upNextEnd = ref(null); // sentinel after the last card: loads the next page when it comes near the screen
+let upNextObserver = null;
+watch(upNextEnd, (el) => {
+  upNextObserver?.disconnect();
+  if (!el) return;
+  upNextObserver = new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    upNextLimit.value += UP_NEXT_PAGE;
+    // Observe again after the new cards render: if the end is still near, the initial callback loads another page.
+    upNextObserver.unobserve(el);
+    requestAnimationFrame(() => requestAnimationFrame(() => upNextObserver?.observe(el)));
+  }, { rootMargin: '600px' });
+  upNextObserver.observe(el);
+});
+onBeforeUnmount(() => upNextObserver?.disconnect());
 
 const readPref = (key, fallback) => { try { const v = localStorage.getItem(key); return v === null ? fallback : v === '1'; } catch { return fallback; } };
 const savePref = (key, v) => { try { localStorage.setItem(key, v ? '1' : '0'); } catch { /* storage unavailable */ } };
@@ -230,7 +264,7 @@ const onKey = (e) => {
   // Esc closes an open menu first; only then does it leave the watch page.
   if (e.key === 'Escape' && moreOpen.value) { moreOpen.value = false; return; }
   if (e.key === 'Escape' && !document.fullscreenElement) emit('back');
-  if (kind.value !== 'video') {
+  if (!playable.value) {
     if (e.key === 'ArrowRight' && nextItem.value) emit('open', nextItem.value);
     if (e.key === 'ArrowLeft' && prevItem.value) emit('open', prevItem.value);
   }
@@ -264,8 +298,9 @@ onBeforeUnmount(() => {
         @pointercancel="onPointerUp"
       >
         <VideoPlayer
-          v-if="kind === 'video'"
+          v-if="playable"
           v-model:auto-next="autoplay"
+          :audio="kind === 'audio'"
           :src="mediaUrl(item)"
           :title="item.name"
           :has-next="!!nextVideo"
@@ -336,23 +371,27 @@ onBeforeUnmount(() => {
     <aside ref="sideEl" class="watch-side">
       <div class="side-head">
         <strong>Tiếp theo</strong>
-        <label v-if="kind === 'video'" class="switch"><input v-model="autoplay" type="checkbox" /> Tự phát</label>
+        <label v-if="playable" class="switch"><input v-model="autoplay" type="checkbox" /> Tự phát</label>
       </div>
-      <MediaCard
-        v-for="it in upNext"
-        :key="it.id"
-        :item="it"
-        :src="mediaUrl(it)"
-        :compact="!isTheater"
-        :can-encrypt="canEncrypt"
-        :views="me?.views[it.key]?.c || 0"
-        :liked="!!me?.likes[it.key]"
-        @open="emit('open', it)"
-        @save="emit('save', it)"
-        @encrypt="emit('encrypt', it)"
-        @export="emit('export', it)"
-        @remove="emit('remove', it)"
-      />
+      <template v-for="(group, g) in [upNext.rest, upNext.suggestions]" :key="g">
+        <div v-if="g === 1 && group.length" class="side-sub">Đề xuất khác</div>
+        <MediaCard
+          v-for="it in group"
+          :key="it.id"
+          :item="it"
+          :src="mediaUrl(it)"
+          :compact="!isTheater"
+          :can-encrypt="canEncrypt"
+          :views="me?.views[it.key]?.c || 0"
+          :liked="!!me?.likes[it.key]"
+          @open="emit('open', it)"
+          @save="emit('save', it)"
+          @encrypt="emit('encrypt', it)"
+          @export="emit('export', it)"
+          @remove="emit('remove', it)"
+        />
+      </template>
+      <div v-if="upNextMore" ref="upNextEnd" class="side-end"></div>
     </aside>
   </div>
 </template>

@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const pvf = require('./pvfile.cjs');
+const exif = require('./exifthumb.cjs');
 const { UserData, GuestData, LIMITS: USER_LIMITS } = require('./userdata.cjs');
 let guestStore = null; // Promise<GuestData>, shared by all view-only sessions
 // Encrypted per-user data (likes, views, playlists). One opaque file per user, outside the media folders.
@@ -35,6 +36,8 @@ const MEDIA_BY_EXT = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp',
   '.avif': 'image/avif', '.bmp': 'image/bmp', '.heic': 'image/heic', '.heif': 'image/heif', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
   '.ogv': 'video/ogg', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav', '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg', '.weba': 'audio/webm',
 };
 const SAFE_MIME = new Set(Object.values(MEDIA_BY_EXT));
 // Encrypted files for folder X go to one subfolder of X (unless X is itself a vault folder). Its name is chosen by
@@ -186,7 +189,8 @@ async function mapLimit(items, limit, fn) {
 async function listPvf(dir) {
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
-    return entries.filter((e) => e.isFile() && isVaultExt(e.name)).map((e) => e.name);
+    // Links included: Windows reports cloud files (OneDrive…) as links. Readers fail on anything that is not a file.
+    return entries.filter((e) => (e.isFile() || e.isSymbolicLink()) && isVaultExt(e.name)).map((e) => e.name);
   } catch (e) {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
     throw e;
@@ -320,7 +324,7 @@ async function prepareVault(s, folder) {
   Object.assign(folder, { target, prefix: `${name}/`, vaultExists: true });
 }
 
-// Finds plaintext images/videos under the folder (recursively), skipping the vault subfolder and
+// Finds plaintext images/videos/audio under the folder (recursively), skipping the vault subfolder and
 // files that were already encrypted earlier (matched by original name + size + modified time).
 const sourceKey = (src) => `${src.name}|${src.size}|${Math.floor(src.mtimeMs)}`;
 async function scanPlain(folder, limit = 200000) {
@@ -329,8 +333,8 @@ async function scanPlain(folder, limit = 200000) {
   if (isVaultName(path.basename(folder.path))) return { items: [], already: 0, usedDirs };
   const known = new Set();
   for (const f of folder.files.values()) if (f.meta.source) known.add(sourceKey(f.meta.source));
-  const items = [];
-  let already = 0, visited = 0;
+  const found = [];
+  let visited = 0;
   const walk = async (dir, rel) => {
     let entries;
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -342,18 +346,29 @@ async function scanPlain(folder, limit = 200000) {
         if (!usedDirs.has(e.name.toLowerCase())) usedDirs.set(e.name.toLowerCase(), rel ? `${rel}/${e.name}` : e.name);
         if (isSkippedDir(e.name) || isVaultName(e.name)) continue;
         await walk(full, rel ? `${rel}/${e.name}` : e.name);
-      } else if (e.isFile()) {
+      } else if (e.isFile() || e.isSymbolicLink()) {
+        // Windows reports cloud files (OneDrive, iCloud Photos…) and other reparse points as links: the stat below
+        // (which follows them) decides whether they are files.
         const mime = MEDIA_BY_EXT[path.extname(e.name).toLowerCase()];
-        if (!mime) continue;
-        let st;
-        try { st = await fs.stat(full); } catch { continue; }
-        const source = { name: e.name, size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
-        if (known.has(sourceKey(source))) { already++; continue; }
-        items.push({ id: `p:${rel ? rel + '/' : ''}${e.name}`, full, album: rel, mime, source });
+        if (mime) found.push({ name: e.name, full, rel, mime });
       }
     }
   };
   await walk(folder.path, '');
+  // Sizes and dates are read in parallel: one stat at a time is slow on hard disks and network drives.
+  const stats = new Array(found.length);
+  await mapLimit(found.map((f, i) => i), 16, async (i) => {
+    try { stats[i] = await fs.stat(found[i].full); } catch { /* vanished: skipped */ }
+  });
+  const items = [];
+  let already = 0;
+  found.forEach(({ name, full, rel, mime }, i) => {
+    const st = stats[i];
+    if (!st?.isFile()) return;
+    const source = { name, size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
+    if (known.has(sourceKey(source))) { already++; return; }
+    items.push({ id: `p:${rel ? rel + '/' : ''}${name}`, full, album: rel, mime, source });
+  });
   return { items, already, usedDirs };
 }
 
@@ -597,6 +612,7 @@ const plainStats = (items) => ({
   count: items.length,
   images: items.filter((i) => i.mime.startsWith('image/')).length,
   videos: items.filter((i) => i.mime.startsWith('video/')).length,
+  audios: items.filter((i) => i.mime.startsWith('audio/')).length,
   bytes: items.reduce((n, i) => n + i.source.size, 0),
 });
 const jobRunning = () => job?.state === 'running';
@@ -651,8 +667,14 @@ app.use((req, res, next) => {
     if (req.path !== '/api/bootstrap' && req.headers['x-pvault-token'] !== TOKEN && req.query.token !== TOKEN) {
       return res.status(403).json({ error: 'Token không hợp lệ. Hãy tải lại trang.' });
     }
-    // Any real request (browsing, opening, streaming a playing video…) counts as activity.
-    if (session && !PASSIVE_PATHS.has(req.path)) session.lastActive = Date.now();
+    if (session) {
+      // Lock an overdue session before this request could refresh it: after the PC sleeps, the watchdog
+      // may not have run yet when the first request arrives.
+      checkAutoLock();
+      // Only actions count as activity. GETs (thumbnails, media streams, a looping hover preview…) happen
+      // by themselves; a video the user is watching is reported by the page's ping instead.
+      if (req.method !== 'GET' && !PASSIVE_PATHS.has(req.path)) session.lastActive = Date.now();
+    }
   }
   next();
 });
@@ -935,7 +957,7 @@ app.post('/api/job/cancel', requireSession, (req, res) => {
 });
 
 // ---------- files ----------
-// Encrypted files that open with this password plus ordinary images/videos, newest first.
+// Encrypted files that open with this password plus ordinary images/videos/audio, newest first.
 app.get('/api/files', requireFolder, (req, res) => {
   const f = session.folder;
   const files = [...[...f.files.values()].map(publicEntry), ...[...f.plain.values()].map(plainEntry)]
@@ -1009,6 +1031,37 @@ app.get('/api/media/:id', requireFolder, route(async (req, res) => {
   }
 }));
 
+// The preview JPEG embedded in a JPEG's EXIF data (reads only the head of the file). 404 when there is none.
+// X-Orientation carries the photo's EXIF orientation, which the embedded preview shares but does not apply.
+app.get('/api/thumb/:id', requireFolder, route(async (req, res) => {
+  const s = session;
+  const entry = s.folder.files.get(req.params.id);
+  const plainItem = entry ? null : s.folder.plain.get(req.params.id);
+  if (!entry && !plainItem) throw new HttpError(404, 'Không tìm thấy file.');
+  const mime = entry ? entry.meta.mime : plainItem.mime;
+  if (mime !== 'image/jpeg') return res.status(404).end();
+  let head;
+  if (entry) {
+    const key = await s.key(entry.info.kdf, entry.info.version);
+    const parts = [];
+    const end = Math.min(entry.meta.size, exif.HEAD_BYTES) - 1;
+    if (end >= 0) for await (const b of pvf.streamRange(entry.path, entry.info, entry.meta.size, s.keyFn(key), 0, end)) parts.push(b);
+    head = Buffer.concat(parts);
+  } else {
+    const handle = await fs.open(plainItem.full, 'r');
+    try {
+      const b = Buffer.alloc(exif.HEAD_BYTES);
+      const { bytesRead } = await handle.read(b, 0, b.length, 0);
+      head = b.subarray(0, bytesRead);
+    } finally { await handle.close(); }
+  }
+  const t = exif.exifThumbnail(head);
+  if (!t) return res.status(404).end();
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('X-Orientation', String(t.orientation));
+  res.end(t.data);
+}));
+
 app.use('/api', (req, res) => res.status(404).json({ error: 'Không tìm thấy API.' }));
 
 // Serve the production UI. In development Vite serves the UI on port 5173.
@@ -1044,13 +1097,14 @@ function autoLock(s, reason) {
   session = guest;
   if (dir) scanFolder(guest, dir).then((f) => { if (session === guest && !guest.folder) guest.folder = f; }).catch(() => {});
 }
-setInterval(() => {
+function checkAutoLock() {
   const s = session;
   if (!s?.password || jobRunning()) return; // never interrupt a running encrypt/export job
   const now = Date.now();
   if (s.idleMs && now - s.lastActive > s.idleMs) autoLock(s, 'idle');
   else if (s.lastSeen && now - s.lastSeen > PAGE_TIMEOUT_MS) autoLock(s, 'closed');
-}, WATCHDOG_MS).unref();
+}
+setInterval(checkAutoLock, WATCHDOG_MS).unref();
 
 const shutdown = () => { session?.lock(); session = null; server.close(() => process.exit(0)); };
 process.on('SIGINT', shutdown);
