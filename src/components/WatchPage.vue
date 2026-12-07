@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { placeMenu } from '../popup.js';
 import MediaCard from './MediaCard.vue';
 import VideoPlayer from './VideoPlayer.vue';
 import Icon from './Icon.vue';
@@ -13,8 +14,11 @@ const props = defineProps({
   mediaUrl: { type: Function, required: true },
   canEncrypt: Boolean,
   me: { type: Object, default: null }, // logged-in user's { likes, views, playlists }; null when not logged in
+  // Mini player: back on the home page, the video keeps playing in a small window in the corner (like YouTube).
+  // The page stays mounted, so it is the very same <video> element: playback goes on without a break.
+  mini: Boolean,
 });
-const emit = defineEmits(['back', 'open', 'encrypt', 'export', 'remove', 'like', 'save']);
+const emit = defineEmits(['back', 'open', 'encrypt', 'export', 'remove', 'like', 'save', 'rename', 'move', 'playing', 'expand', 'close-mini']);
 const liked = computed(() => !!props.me?.likes[props.item.key]);
 const views = computed(() => props.me?.views[props.item.key]?.c || 0);
 // When the item was viewed before this visit: captured as the item opens, before this view is recorded.
@@ -25,6 +29,8 @@ watch(() => props.item.key, () => {
 }, { immediate: true });
 const saved = computed(() => !!props.me?.playlists.some((p) => p.items.includes(props.item.key)));
 const moreOpen = ref(false);
+const moreEl = ref(null);
+const toggleMore = () => { moreOpen.value = !moreOpen.value; if (moreOpen.value) nextTick(() => placeMenu(moreEl.value)); };
 const closeMore = () => { moreOpen.value = false; };
 watch(() => props.item.id, closeMore);
 onMounted(() => document.addEventListener('click', closeMore));
@@ -257,9 +263,11 @@ const mediaStyle = computed(() => {
 });
 
 const sideEl = ref(null); // "Up next" list: scrolls on its own in the two-column layout
-watch(() => props.item.id, () => { window.scrollTo({ top: 0 }); if (sideEl.value) sideEl.value.scrollTop = 0; });
+watch(() => props.item.id, () => { if (props.mini) return; window.scrollTo({ top: 0 }); if (sideEl.value) sideEl.value.scrollTop = 0; });
+watch(() => props.mini, (m) => { if (m) moreOpen.value = false; });
 
 const onKey = (e) => {
+  if (props.mini) return;
   if (e.defaultPrevented || e.target.closest?.('input, textarea')) return;
   // Esc closes an open menu first; only then does it leave the watch page.
   if (e.key === 'Escape' && moreOpen.value) { moreOpen.value = false; return; }
@@ -286,7 +294,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div :class="['watch', { theater: isTheater }]">
+  <div :class="['watch', { theater: isTheater && !mini, mini }]">
     <div class="watch-main">
       <div
         ref="playerEl"
@@ -306,6 +314,8 @@ onBeforeUnmount(() => {
           :has-next="!!nextVideo"
           :has-prev="!!prevVideo"
           :theater="theater"
+          :mini="mini"
+          @playing="(p) => emit('playing', p)"
           @next="nextVideo && emit('open', nextVideo)"
           @prev="prevVideo && emit('open', prevVideo)"
           @toggle-theater="theater = !theater"
@@ -334,6 +344,15 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+      <div v-if="mini" class="mini-info">
+        <div class="mini-text" title="Mở lại trang xem" @click="emit('expand')">
+          <strong>{{ item.name }}</strong>
+          <small>{{ item.album || 'Thư mục gốc' }}</small>
+        </div>
+        <button class="icon-btn small" title="Mở lại trang xem" @click="emit('expand')"><Icon name="expand" :size="18" /></button>
+        <button class="icon-btn small" title="Đóng" @click="emit('close-mini')"><Icon name="close" :size="18" /></button>
+      </div>
+      <template v-else>
       <h1 class="watch-title">{{ item.name }}</h1>
       <div class="watch-bar">
         <div class="watch-channel">
@@ -349,11 +368,13 @@ onBeforeUnmount(() => {
             <button :class="['btn', { liked: saved }]" title="Lưu vào playlist" @click="emit('save', item)"><Icon name="playlist" :size="16" /> Lưu</button>
           </template>
           <span v-if="item.encrypted" class="lock-mark" title="Đã mã hóa"><Icon name="lock" :size="18" /></span>
-          <!-- Encryption actions stay out of sight in a ⋮ menu, like YouTube's "…" button -->
-          <div v-if="item.encrypted || canEncrypt" class="more-wrap" @click.stop>
-            <button :class="['btn', 'round', { open: moreOpen }]" title="Thêm" @click="moreOpen = !moreOpen"><Icon name="more" :size="18" /></button>
-            <div v-if="moreOpen" class="menu-pop" @click="moreOpen = false">
-              <button v-if="!item.encrypted" @click="emit('encrypt', item)"><Icon name="lock" :size="16" /> Mã hóa file này</button>
+          <!-- Rename and encryption actions stay out of sight in a ⋮ menu, like YouTube's "…" button -->
+          <div class="more-wrap" @click.stop>
+            <button :class="['btn', 'round', { open: moreOpen }]" title="Thêm" @click="toggleMore"><Icon name="more" :size="18" /></button>
+            <div v-if="moreOpen" ref="moreEl" class="menu-pop" @click="moreOpen = false">
+              <button @click="emit('rename', item)"><Icon name="edit" :size="16" /> Đổi tên</button>
+              <button v-if="canEncrypt" @click="emit('move', item)"><Icon name="folder" :size="16" /> Di chuyển đến thư mục…</button>
+              <button v-if="!item.encrypted && canEncrypt" @click="emit('encrypt', item)"><Icon name="lock" :size="16" /> Mã hóa file này</button>
               <button v-if="item.encrypted" @click="emit('export', item)"><Icon name="download" :size="16" /> Xuất ra file thường</button>
               <button v-if="item.encrypted" @click="emit('remove', item)"><Icon name="trash" :size="16" /> Xóa file mã hóa</button>
             </div>
@@ -367,8 +388,9 @@ onBeforeUnmount(() => {
         </strong>
         <span v-if="me && lastSeen" class="muted"> · Bạn xem lần trước {{ timeAgo(lastSeen) }}</span>
       </div>
+      </template>
     </div>
-    <aside ref="sideEl" class="watch-side">
+    <aside v-if="!mini" ref="sideEl" class="watch-side">
       <div class="side-head">
         <strong>Tiếp theo</strong>
         <label v-if="playable" class="switch"><input v-model="autoplay" type="checkbox" /> Tự phát</label>
@@ -389,6 +411,8 @@ onBeforeUnmount(() => {
           @encrypt="emit('encrypt', it)"
           @export="emit('export', it)"
           @remove="emit('remove', it)"
+          @rename="emit('rename', it)"
+          @move="emit('move', it)"
         />
       </template>
       <div v-if="upNextMore" ref="upNextEnd" class="side-end"></div>

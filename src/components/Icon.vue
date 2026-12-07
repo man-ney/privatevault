@@ -12,7 +12,8 @@ const paths = {
   folder: 'M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z',
   plus: 'M12 5v14M5 12h14',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6',
-  more: 'M12 6h.01M12 12h.01M12 18h.01',
+  // Three filled dots (see FILLED): drawn as strokes they were only as thick as the line.
+  more: 'M12 3.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5zM12 10.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5zM12 17.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5z',
   back: 'M15 18l-6-6 6-6',
   next: 'M9 18l6-6-6-6',
   close: 'M6 6l12 12M18 6 6 18',
@@ -27,6 +28,7 @@ const paths = {
   download:'M12 4v11M7 10.5l5 5 5-5M5 20h14',
   theater: 'M3 6h18v12H3z',
   'theater-off': 'M5 8h14v8H5z',
+  expand: 'M4 4h16v16H4zM10 14l-3 3M7 13v4h4M14 10l3-3M13 7h4v4',
   fullscreen: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
   'fullscreen-exit': 'M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5',
   swap: 'M3 7a1 1 0 0 1 1-1h4l2 2h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM10 12h7M14.5 9.5 17 12l-2.5 2.5',
@@ -34,10 +36,11 @@ const paths = {
   select: 'M4 4h16v16H4zM8.5 12.5l2.5 2.5 4.5-5',
   shield:'M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z',
 };
+const FILLED = new Set(['more']);
 </script>
 
 <template>
-  <svg :width="size" :height="size" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg :width="size" :height="size" viewBox="0 0 24 24" :fill="FILLED.has(name) ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path :d="paths[name]" />
   </svg>
 </template>

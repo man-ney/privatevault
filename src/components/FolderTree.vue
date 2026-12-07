@@ -7,8 +7,9 @@ defineProps({
   selected: { type: String, default: null },
   expanded: { type: Set, required: true },
   depth: { type: Number, default: 0 },
+  editable: Boolean, // logged in: hovering a row shows "new subfolder / rename / delete"
 });
-const emit = defineEmits(['select', 'toggle']);
+const emit = defineEmits(['select', 'toggle', 'create', 'rename', 'delete']);
 </script>
 
 <template>
@@ -31,6 +32,11 @@ const emit = defineEmits(['select', 'toggle']);
         <span v-else class="tree-caret"></span>
         <Icon name="folder" :size="16" />
         <span class="tree-name">{{ n.name }}</span>
+        <span v-if="editable" class="tree-actions" @click.stop>
+          <button title="Tạo thư mục con" @click="emit('create', n.path)"><Icon name="plus" :size="14" /></button>
+          <button title="Đổi tên thư mục" @click="emit('rename', n.path)"><Icon name="edit" :size="14" /></button>
+          <button title="Xóa thư mục (chỉ khi rỗng)" @click="emit('delete', n.path)"><Icon name="trash" :size="14" /></button>
+        </span>
         <b>{{ n.count }}</b>
       </div>
       <FolderTree
@@ -39,8 +45,12 @@ const emit = defineEmits(['select', 'toggle']);
         :selected="selected"
         :expanded="expanded"
         :depth="depth + 1"
+        :editable="editable"
         @select="(p) => emit('select', p)"
         @toggle="(p) => emit('toggle', p)"
+        @create="(p) => emit('create', p)"
+        @rename="(p) => emit('rename', p)"
+        @delete="(p) => emit('delete', p)"
       />
     </li>
   </ul>

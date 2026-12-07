@@ -16,7 +16,7 @@
 //   56 chunk size u32     4
 //   60 meta length u32    4
 //   64 meta offset u64    8
-//   72 reserved           8
+//   72 reserved           8   (bytes 72-75: count of metadata rewrites, see rewriteMeta; ignored when reading)
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -226,6 +226,89 @@ async function* streamRange(filePath, info, size, key, start, end) {
   }
 }
 
+// ---------- replacing the metadata of an existing file (rename) ----------
+// The media chunks never change; only the metadata record at the end and the meta length in the header do.
+// Before touching the file, the old header + old record are saved (with a checksum) to "<file>.pvmeta" and synced.
+// The new record is synced before the header that authenticates it is written, so after a crash either:
+//   - the header on disk is still the old one: the old record is put back from the journal, or
+//   - the header is the new one: the new record is already complete, and the journal is just removed.
+const JOURNAL_EXT = '.pvmeta';
+const journalSum = (data) => crypto.createHash('sha256').update(data).digest();
+
+async function rewriteMeta(filePath, info, key, meta) {
+  const plain = Buffer.from(JSON.stringify(meta), 'utf8');
+  if (plain.length > MAX_META) throw new Error('Metadata quá lớn.');
+  const metaLength = plain.length + OVERHEAD;
+  // Same header (version, KDF, salt, id…), only the metadata length changes, plus a rewrite counter in the
+  // reserved bytes (ignored by readers) so the new header always differs from the old one, even for a name of
+  // the same length: recovery tells them apart by the header alone.
+  const header = Buffer.from(info.header);
+  header.writeUInt32LE(metaLength, 60);
+  header.writeUInt32LE((header.readUInt32LE(72) + 1) >>> 0, 72);
+  const record = encryptGcm(key, plain, metaAAD(header));
+  const journal = filePath + JOURNAL_EXT;
+
+  const handle = await fsp.open(filePath, 'r+');
+  let journalWritten = false;
+  try {
+    const cur = Buffer.alloc(HEADER_SIZE);
+    await handle.read(cur, 0, HEADER_SIZE, 0);
+    if (!cur.equals(info.header)) throw new Error('File đã bị thay đổi. Hãy quét lại thư mục.');
+    const old = Buffer.alloc(info.metaLength);
+    const { bytesRead } = await handle.read(old, 0, old.length, info.metaOffset);
+    if (bytesRead !== old.length) throw new Error('Không đọc được metadata.');
+
+    const saved = Buffer.concat([info.header, old]);
+    const j = await fsp.open(journal, 'wx'); // exists: another rename of this file is in progress
+    try { await j.write(Buffer.concat([saved, journalSum(saved)])); await j.sync(); } finally { await j.close(); }
+    journalWritten = true;
+
+    await handle.truncate(info.metaOffset);
+    await handle.write(record, 0, record.length, info.metaOffset);
+    await handle.sync();
+    await handle.write(header, 0, HEADER_SIZE, 0);
+    await handle.sync();
+  } catch (e) {
+    await handle.close().catch(() => {});
+    if (journalWritten) await recoverMeta(filePath).catch(() => {});
+    if (e.code === 'EEXIST') throw new Error('File này đang được đổi tên. Hãy thử lại sau.');
+    throw e;
+  }
+  await handle.close();
+  await fsp.unlink(journal).catch(() => {});
+  return { ...info, metaLength, header };
+}
+
+// Finishes or undoes an interrupted rewriteMeta() using "<file>.pvmeta". Needs no key.
+async function recoverMeta(filePath) {
+  const journal = filePath + JOURNAL_EXT;
+  let data;
+  try { data = await fsp.readFile(journal); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  const saved = data.subarray(0, data.length - 32);
+  // Incomplete or damaged journal: it was being written, so the file itself was not touched yet.
+  if (data.length <= HEADER_SIZE + 32 || !journalSum(saved).equals(data.subarray(data.length - 32))) {
+    await fsp.unlink(journal);
+    return;
+  }
+  const oldHeader = saved.subarray(0, HEADER_SIZE), oldRecord = saved.subarray(HEADER_SIZE);
+  const metaOffset = Number(oldHeader.readBigUInt64LE(64));
+  let handle;
+  try { handle = await fsp.open(filePath, 'r+'); } catch (e) {
+    if (e.code === 'ENOENT') { await fsp.unlink(journal); return; } // file deleted since
+    throw e;
+  }
+  try {
+    const cur = Buffer.alloc(HEADER_SIZE);
+    await handle.read(cur, 0, HEADER_SIZE, 0);
+    if (cur.equals(oldHeader)) { // the new header never made it: put the old record back
+      await handle.truncate(metaOffset);
+      await handle.write(oldRecord, 0, oldRecord.length, metaOffset);
+      await handle.sync();
+    }
+  } finally { await handle.close(); }
+  await fsp.unlink(journal);
+}
+
 // True when the file starts with the PrivateVault header, whatever its name.
 async function hasMagic(file) {
   let handle;
@@ -237,4 +320,7 @@ async function hasMagic(file) {
   } catch { return false; } finally { await handle?.close().catch(() => {}); }
 }
 
-module.exports = { EXT, EXTS, hasMagic, VERSION, DEFAULT_KDF, deriveKey, readInfo, openMeta, encryptToFolder, streamRange };
+module.exports = {
+  EXT, EXTS, JOURNAL_EXT, hasMagic, VERSION, DEFAULT_KDF, deriveKey, readInfo, openMeta, encryptToFolder, streamRange,
+  rewriteMeta, recoverMeta,
+};

@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { placeMenu } from '../popup.js';
 import { thumbnail } from '../thumbs.js';
 import { formatDuration, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
 import Icon from './Icon.vue';
@@ -17,7 +18,7 @@ const props = defineProps({
   liked: Boolean,
   inPlaylist: Boolean, // shown inside a playlist: offer "remove from playlist"
 });
-const emit = defineEmits(['open', 'encrypt', 'export', 'remove', 'select', 'select-start', 'save', 'unlist']);
+const emit = defineEmits(['open', 'encrypt', 'export', 'remove', 'select', 'select-start', 'save', 'unlist', 'rename', 'move']);
 const onClick = (e) => {
   if (!props.selecting) emit('open', props.item);
   else if (props.selectable) emit('select', e);
@@ -30,6 +31,8 @@ const loaded = ref(false);
 const preview = ref(false);
 const animated = ref(false); // animated GIF/WebP/PNG/AVIF: plays on hover like a video
 const menu = ref(false);
+const menuEl = ref(null);
+const toggleMenu = () => { menu.value = !menu.value; if (menu.value) nextTick(() => placeMenu(menuEl.value)); };
 const kind = computed(() => kindOf(props.item));
 let observer = null, hoverTimer = null, request = null, onScreen = false, unmounted = false;
 
@@ -85,11 +88,13 @@ const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.valu
       </div>
       <!-- ⋮ menu sits to the right of the title, like YouTube -->
       <div v-if="!selecting" class="card-actions">
-        <button :class="['card-menu', { open: menu }]" title="Tùy chọn" @click.stop="menu = !menu"><Icon name="more" :size="20" /></button>
-        <div v-if="menu" class="menu-pop" @click.stop>
+        <button :class="['card-menu', { open: menu }]" title="Tùy chọn" @click.stop="toggleMenu"><Icon name="more" :size="20" /></button>
+        <div v-if="menu" ref="menuEl" class="menu-pop" @click.stop>
           <button @click="menu = false; emit('save', item)"><Icon name="playlist" :size="16" /> Lưu vào playlist</button>
           <button v-if="inPlaylist" @click="menu = false; emit('unlist', item)"><Icon name="close" :size="16" /> Xóa khỏi playlist này</button>
           <button v-if="selectable" @click="menu = false; emit('select-start', item)"><Icon name="select" :size="16" /> Chọn</button>
+          <button @click="menu = false; emit('rename', item)"><Icon name="edit" :size="16" /> Đổi tên</button>
+          <button v-if="canEncrypt" @click="menu = false; emit('move', item)"><Icon name="folder" :size="16" /> Di chuyển đến thư mục…</button>
           <button v-if="!item.encrypted" @click="menu = false; emit('encrypt', item)"><Icon name="lock" :size="16" /> Mã hóa file này</button>
           <button v-if="item.encrypted" @click="menu = false; emit('export', item)"><Icon name="download" :size="16" /> Xuất ra file thường</button>
           <button v-if="item.encrypted" @click="menu = false; emit('remove', item)"><Icon name="trash" :size="16" /> Xóa file mã hóa</button>

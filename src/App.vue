@@ -75,6 +75,8 @@ const encryptDialog = ref(null); // { ids: string[] | null, count, bytes }
 const deleteOriginals = ref(false);
 const exportDialog = ref(null); // { ids, count, bytes, name }
 const deleteEncrypted = ref(false);
+const renameDialog = ref(null); // { item, base, ext }
+const renameInput = ref(null);
 
 // Bulk job
 const job = ref(null);
@@ -170,18 +172,20 @@ const inAlbum = (fileAlbum, a) => a === null || fileAlbum === a || (a !== '' && 
 
 // ---------- sidebar folder tree (built from the subfolders that hold media) ----------
 const folderName = computed(() => (folder.value?.path || '').split(/[\\/]/).filter(Boolean).pop() || folder.value?.path || '');
+const libDirs = ref([]); // every subfolder of the library on disk, empty ones included
 const folderTree = computed(() => {
   const root = { children: new Map() };
-  for (const f of files.value) {
-    if (!f.album) continue;
+  const add = (album, n) => {
     let node = root, p = '';
-    for (const part of f.album.split('/')) {
+    for (const part of album.split('/')) {
       p = p ? p + '/' + part : part;
       if (!node.children.has(part)) node.children.set(part, { name: part, path: p, count: 0, children: new Map() });
       node = node.children.get(part);
-      node.count++;
+      node.count += n;
     }
-  }
+  };
+  for (const d of libDirs.value) add(d, 0);
+  for (const f of files.value) if (f.album) add(f.album, 1);
   const toArray = (m) => [...m.values()]
     .sort((a, b) => a.name.localeCompare(b.name, 'vi', { numeric: true }))
     .map((n) => ({ ...n, children: toArray(n.children) }));
@@ -286,6 +290,34 @@ const gridRows = computed(() => {
 });
 const watching = computed(() => files.value.find((f) => f.id === watchingId.value) || null);
 
+// ---------- mini player (like YouTube) ----------
+// Leaving the watch page while a video/audio is playing keeps it playing in a small window in the corner of the
+// home page. The watch page itself stays mounted in "mini" mode, so it is the same <video> element.
+const miniId = ref(null);
+const playerPlaying = ref(false); // reported by the player on the watch page
+const miniItem = computed(() => (miniId.value && files.value.find((f) => f.id === miniId.value)) || null);
+const playerItem = computed(() => watching.value || miniItem.value);
+// Sync: decided at the moment the watch page is left, before anything else (e.g. resetView) runs.
+watch(watchingId, (now, before) => {
+  if (now) { miniId.value = null; return; }
+  const left = before && files.value.find((f) => f.id === before);
+  const kind = left && kindOf(left);
+  miniId.value = left && playerPlaying.value && (kind === 'video' || kind === 'audio') ? left.id : null;
+}, { flush: 'sync' });
+const closeMini = () => { miniId.value = null; };
+// Back to the full watch page (not counted as a new view).
+const expandMini = () => {
+  if (!miniId.value) return;
+  watchingId.value = miniId.value;
+  navigate('push', { from: 'grid' });
+};
+// "Next" (or auto-next at the end) inside the mini player stays in the mini player.
+const onWatchOpen = (item) => {
+  const kind = kindOf(item);
+  if (!watchingId.value && miniId.value && (kind === 'video' || kind === 'audio')) { miniId.value = item.id; recordView(item); return; }
+  openItem(item);
+};
+
 // ---------- multi-select (encrypt only some unencrypted files) ----------
 const selectedIds = ref(new Set());
 const selecting = ref(false);
@@ -350,11 +382,13 @@ let noticeTimer = null;
 watch(notice, (v) => { clearTimeout(noticeTimer); if (v) noticeTimer = setTimeout(() => { notice.value = ''; }, 4000); });
 
 const resetView = () => {
-  files.value = []; folder.value = null; picker.value = null; confirmOpen.value = false; encryptDialog.value = null; exportDialog.value = null; vaultDialog.value = null;
+  files.value = []; folder.value = null; picker.value = null; confirmOpen.value = false; encryptDialog.value = null; exportDialog.value = null; vaultDialog.value = null; renameDialog.value = null; folderDialog.value = null; moveDialog.value = null;
+  libDirs.value = [];
   unlockOpen.value = false; unlockPassword.value = ''; unlockUsername.value = '';
   job.value = null; deleteOriginals.value = false; watchingId.value = null; album.value = null; search.value = '';
   collection.value = 'all'; playlistDialog.value = null;
   stopPolling(); clearThumbs(); clearSelection();
+  miniId.value = null;
 };
 const run = async (fn) => {
   error.value = ''; busy.value = true;
@@ -495,6 +529,7 @@ const refreshFiles = async () => {
   const before = watching.value;
   const data = await api('/api/files');
   files.value = data.files;
+  libDirs.value = data.dirs || [];
   folder.value = data.folder;
   if (data.folder) hasPassword.value = data.folder.hasPassword;
   // Drop selections whose files are gone (e.g. after a job finished).
@@ -519,6 +554,7 @@ const openFolder = (path, mode = 'push') => run(async () => {
   folderInput.value = summary.path;
   folder.value = summary;
   album.value = null; watchingId.value = null; kindFilter.value = 'all'; statusFilter.value = 'all';
+  miniId.value = null; // ids belong to the previous folder
   await refreshFiles();
   stage.value = 'library';
   if (mode !== 'none') navigate(mode);
@@ -538,6 +574,7 @@ const rescan = async () => {
 const changeFolder = () => {
   error.value = '';
   watchingId.value = null;
+  miniId.value = null;
   stage.value = 'folder';
   navigate('push');
 };
@@ -578,14 +615,14 @@ if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 async function applyState(s) {
   applying = true;
   try {
-    picker.value = null; encryptDialog.value = null; exportDialog.value = null;
+    picker.value = null; encryptDialog.value = null; exportDialog.value = null; renameDialog.value = null;
     // An entry from another folder: reopen that folder first (not while a bulk job is running).
     if (s.stage === 'library' && s.folder && s.folder !== folder.value?.path) {
       const ok = !jobRunning.value && await openFolder(s.folder, 'none');
       if (!ok) { history.replaceState(snapshot(), ''); return; }
     }
     if (s.stage === 'library' && !folder.value) {
-      stage.value = 'folder'; watchingId.value = null;
+      stage.value = 'folder'; watchingId.value = null; miniId.value = null;
       history.replaceState(snapshot(), '');
       return;
     }
@@ -724,7 +761,7 @@ const openExportDialog = (items) => {
 // ---------- vault folder name (same for every library; files inside are named <id>.pmhf) ----------
 const VAULT_SUGGESTIONS = ['partbak_0412', 'dgbackup_pool', 'imgstore_7c', 'vdisk_pool_3c'];
 const vaultDialog = ref(null); // { name }
-const vaultName = computed(() => me.value.settings?.vaultName || folder.value?.vault?.name || 'PrivateVault');
+const vaultName = computed(() => me.value.settings?.vaultName || folder.value?.vault?.name || 'hfdata');
 const openVaultDialog = () => { error.value = ''; vaultDialog.value = { name: me.value.settings?.vaultName || folder.value?.vault?.name || '' }; };
 const saveVault = () => {
   const name = vaultDialog.value?.name.trim();
@@ -771,11 +808,141 @@ const startPolling = () => {
 };
 const cancelJob = async () => { try { job.value = await api('/api/job/cancel', { method: 'POST' }); } catch (e) { error.value = e.message; } };
 
+// ---------- rename (only the part before the extension; the extension stays) ----------
+const splitName = (name) => {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? { base: name.slice(0, dot), ext: name.slice(dot) } : { base: name, ext: '' };
+};
+const openRenameDialog = (item) => {
+  error.value = '';
+  renameDialog.value = { item, ...splitName(item.name) };
+  nextTick(() => renameInput.value?.select());
+};
+const submitRename = () => {
+  const dlg = renameDialog.value;
+  const base = dlg?.base.trim();
+  if (!base) return;
+  const old = dlg.item;
+  if (base + dlg.ext === old.name) { renameDialog.value = null; return; }
+  run(async () => {
+    const r = await api('/api/files/rename', { json: { id: old.id, name: base } });
+    if (r.me) me.value = r.me;
+    // A plain file gets a new id (its path): keep it open and selected under the new one.
+    if (r.file.id !== old.id) {
+      if (watchingId.value === old.id) watchingId.value = r.file.id;
+      if (miniId.value === old.id) miniId.value = r.file.id;
+      if (selectedIds.value.has(old.id)) selectedIds.value = new Set([...selectedIds.value].map((id) => (id === old.id ? r.file.id : id)));
+    }
+    await refreshFiles();
+    if (watchingId.value === r.file.id) navigate('replace');
+    renameDialog.value = null;
+    notice.value = `Đã đổi tên thành "${r.file.name}".`;
+  });
+};
+
+// ---------- library folders: create / rename / delete (logged in) ----------
+const folderDialog = ref(null); // { mode: 'create' | 'rename', path (parent for create), name }
+const folderInputEl = ref(null);
+const openFolderDialog = (mode, p) => {
+  error.value = '';
+  folderDialog.value = { mode, path: p, name: mode === 'rename' ? p.split('/').pop() : '' };
+  nextTick(() => folderInputEl.value?.select());
+};
+// Rewrites a folder path (and anything below it) after a rename.
+const movePath = (p, from, to) => (p === from ? to : p?.startsWith(from + '/') ? to + p.slice(from.length) : p);
+const submitFolder = () => {
+  const dlg = folderDialog.value;
+  const name = dlg?.name.trim();
+  if (!name) return;
+  run(async () => {
+    if (dlg.mode === 'create') {
+      const r = await api('/api/folders', { json: { parent: dlg.path, name } });
+      if (dlg.path) expanded.value = new Set([...expanded.value, dlg.path]);
+      notice.value = `Đã tạo thư mục "${r.path}".`;
+    } else {
+      const r = await api('/api/folders/rename', { json: { path: dlg.path, name } });
+      expanded.value = new Set([...expanded.value].map((p) => movePath(p, dlg.path, r.path)));
+      if (album.value !== null) { album.value = movePath(album.value, dlg.path, r.path); navigate('replace'); }
+      if (r.failed.length) error.value = `Đã đổi tên thư mục, nhưng ${r.failed.length} file mã hóa chưa cập nhật được: ${r.failed.map((f) => `${f.name} (${f.error})`).join('; ')}`;
+      else notice.value = `Đã đổi tên thư mục thành "${name}".`;
+    }
+    folderDialog.value = null;
+    await refreshFiles();
+  });
+};
+const deleteFolder = (p) => {
+  if (!confirm(`Xóa thư mục "${p}"? Chỉ xóa được khi thư mục không còn file nào.`)) return;
+  run(async () => {
+    await api('/api/folders/delete', { json: { path: p } });
+    if (album.value !== null && (album.value === p || album.value.startsWith(p + '/'))) { album.value = null; navigate('replace'); }
+    await refreshFiles();
+    notice.value = `Đã xóa thư mục "${p}".`;
+  });
+};
+
+// ---------- move files to another folder ----------
+// { items, dest, conflicts: null | [{ id, name, suggestion, base, ext }], mode: 'suffix' | 'rename' }
+const moveDialog = ref(null);
+// Every folder of the library for the destination list, indented like the tree.
+const folderOptions = computed(() => {
+  const out = [{ path: '', label: folderName.value || 'Thư mục gốc' }];
+  const walk = (nodes, depth) => nodes.forEach((n) => { out.push({ path: n.path, label: '\u00a0\u00a0\u00a0'.repeat(depth) + n.name }); walk(n.children, depth + 1); });
+  walk(folderTree.value, 1);
+  return out;
+});
+const openMoveDialog = (items) => {
+  if (!items.length) return;
+  error.value = '';
+  const here = new Set(items.map((i) => i.album || ''));
+  // Start on the folder being viewed when it differs from where the files are.
+  const dest = album.value !== null && !here.has(album.value) ? album.value : '';
+  moveDialog.value = { items, dest, conflicts: null, mode: 'suffix' };
+};
+const moveDestChanged = () => { if (moveDialog.value) moveDialog.value.conflicts = null; };
+const submitMove = () => {
+  const dlg = moveDialog.value;
+  if (!dlg) return;
+  const body = { ids: dlg.items.map((i) => i.id), dest: dlg.dest };
+  if (dlg.conflicts) {
+    if (dlg.mode === 'suffix') body.onConflict = 'suffix';
+    else {
+      if (dlg.conflicts.some((c) => !c.base.trim())) { error.value = 'Hãy nhập tên mới cho mọi file trùng.'; return; }
+      body.names = Object.fromEntries(dlg.conflicts.map((c) => [c.id, c.base.trim()]));
+    }
+  }
+  run(async () => {
+    let r;
+    try {
+      r = await api('/api/files/move', { json: body });
+    } catch (e) {
+      if (e.status !== 409 || !e.data?.conflicts) throw e;
+      // Name clashes: nothing was moved. Show them and let the user pick suffix or new names.
+      dlg.conflicts = e.data.conflicts.map((c) => {
+        const { ext } = splitName(c.name);
+        return { ...c, ext, base: splitName(c.suggestion).base };
+      });
+      return;
+    }
+    if (r.me) me.value = r.me;
+    if (watchingId.value && r.moved[watchingId.value]) watchingId.value = r.moved[watchingId.value];
+    if (miniId.value && r.moved[miniId.value]) miniId.value = r.moved[miniId.value];
+    clearSelection();
+    moveDialog.value = null;
+    await refreshFiles();
+    if (watchingId.value) navigate('replace');
+    const n = Object.keys(r.moved).length;
+    const where = folderOptions.value.find((o) => o.path === dlg.dest)?.label.trim() || dlg.dest;
+    if (r.failed.length) error.value = `Đã chuyển ${n} file. ${r.failed.length} file lỗi: ${r.failed.map((f) => `${f.name} (${f.error})`).join('; ')}`;
+    else notice.value = `Đã chuyển ${n} file đến "${where}".${r.skipped ? ` ${r.skipped} file đã ở sẵn đó.` : ''}`;
+  });
+};
+
 const removeFile = (file) => {
   if (!confirm(`Xóa vĩnh viễn file mã hóa của "${file.name}"? Không thể hoàn tác.`)) return;
   run(async () => {
     await api(`/api/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' });
     if (watchingId.value === file.id) { watchingId.value = null; navigate('replace'); }
+    if (miniId.value === file.id) miniId.value = null;
     await refreshFiles();
     notice.value = 'Đã xóa file.';
   });
@@ -900,6 +1067,9 @@ const removeFile = (file) => {
       <!-- Folder actions sit in the section header, which stays visible while a long tree scrolls -->
       <div class="tree-head">
         <span class="nav-title">Thư mục</span>
+        <button v-if="hasPassword" class="icon-btn small" :disabled="busy || jobRunning" title="Tạo thư mục mới" @click="openFolderDialog('create', '')">
+          <Icon name="plus" :size="17" />
+        </button>
         <button class="icon-btn small" :disabled="busy" title="Quét lại thư mục" @click="rescan">
           <Icon name="refresh" :size="17" :class="{ spin: rescanning }" />
         </button>
@@ -913,33 +1083,43 @@ const removeFile = (file) => {
           <span class="tree-name">{{ folderName }}</span>
           <b>{{ files.length }}</b>
         </div>
-        <FolderTree :nodes="folderTree" :selected="album" :expanded="expanded" :depth="1" @select="selectFolderNode" @toggle="toggleTree" />
+        <FolderTree
+          :nodes="folderTree" :selected="album" :expanded="expanded" :depth="1" :editable="hasPassword && !jobRunning"
+          @select="selectFolderNode" @toggle="toggleTree"
+          @create="(p) => openFolderDialog('create', p)" @rename="(p) => openFolderDialog('rename', p)" @delete="deleteFolder"
+        />
       </div>
     </aside>
 
-    <main class="content">
+    <main :class="['content', { 'has-mini': miniItem && !watching }]">
       <div v-if="progress" class="alert info">{{ progress }}</div>
       <div v-if="error" class="alert error">{{ error }} <button class="x" @click="error = ''"><Icon name="close" :size="14" /></button></div>
       <div v-if="notice" class="alert ok">{{ notice }}</div>
 
       <WatchPage
-        v-if="watching"
-        :item="watching"
-        :items="visibleFiles.length && visibleFiles.some((f) => f.id === watching.id) ? visibleFiles : files"
+        v-if="playerItem"
+        :item="playerItem"
+        :mini="!watching"
+        :items="visibleFiles.length && visibleFiles.some((f) => f.id === playerItem.id) ? visibleFiles : files"
         :all="files"
         :media-url="mediaUrl"
         :can-encrypt="hasPassword"
         :me="me"
         @back="closeWatch"
-        @open="openItem"
+        @open="onWatchOpen"
+        @playing="(p) => { playerPlaying = p; }"
+        @expand="expandMini"
+        @close-mini="closeMini"
         @encrypt="(it) => openEncryptDialog([it])"
         @export="(it) => openExportDialog([it])"
         @like="toggleLike"
         @save="openPlaylistDialog"
         @remove="removeFile"
+        @rename="openRenameDialog"
+        @move="(it) => openMoveDialog([it])"
       />
 
-      <template v-else>
+      <template v-if="!watching">
         <div v-if="selecting" class="selbar">
           <button class="icon-btn" title="Thoát chế độ chọn (Esc)" @click="clearSelection"><Icon name="close" /></button>
           <div class="selbar-text">
@@ -949,6 +1129,9 @@ const removeFile = (file) => {
           <span class="spacer"></span>
           <button class="btn" :disabled="!selectableVisible.length" @click="allVisibleSelected ? deselectVisible() : selectAllVisible()">
             {{ allVisibleSelected ? 'Bỏ chọn tất cả' : `Chọn tất cả (${selectableVisible.length})` }}
+          </button>
+          <button v-if="selectedItems.length" class="btn" :disabled="jobRunning" title="Chuyển sang thư mục khác" @click="openMoveDialog(selectedItems)">
+            <Icon name="folder" :size="16" /> Di chuyển {{ selectedItems.length }} file
           </button>
           <button v-if="selectedEncrypted.length" class="btn" :disabled="jobRunning" title="Giải mã và lưu thành file thường" @click="openExportDialog(selectedEncrypted)">
             <Icon name="download" :size="16" /> Xuất {{ selectedEncrypted.length }} file
@@ -1024,6 +1207,8 @@ const removeFile = (file) => {
             @save="openPlaylistDialog"
             @unlist="removeFromPlaylist"
             @remove="removeFile"
+            @rename="openRenameDialog"
+            @move="(it) => openMoveDialog([it])"
           />
           </template>
         </div>
@@ -1031,7 +1216,7 @@ const removeFile = (file) => {
     </main>
 
     <!-- Bulk job progress -->
-    <div v-if="job && (jobRunning || !jobDismissed)" class="job-toast">
+    <div v-if="job && (jobRunning || !jobDismissed)" :class="['job-toast', { 'above-mini': miniItem && !watching }]">
       <div class="job-head">
         <strong>{{ jobRunning ? (job.kind === 'export' ? 'Đang xuất file…' : 'Đang mã hóa…') : job.state === 'done' ? (job.kind === 'export' ? 'Đã xuất xong' : 'Đã mã hóa xong') : job.state === 'cancelled' ? 'Đã dừng' : 'Có lỗi' }}</strong>
         <button v-if="jobRunning" class="btn small" @click="cancelJob">Hủy</button>
@@ -1106,6 +1291,73 @@ const removeFile = (file) => {
       <div class="modal-row">
         <button class="btn" @click="vaultDialog = null">Hủy</button>
         <button class="btn primary" :disabled="busy || !vaultDialog.name.trim()" @click="saveVault"><Icon name="folder" :size="16" /> {{ busy ? 'Đang đổi…' : 'Lưu' }}</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="moveDialog" class="modal-backdrop" @click.self="moveDialog = null">
+    <div class="modal small">
+      <h2 class="modal-title">{{ moveDialog.items.length === 1 ? 'Di chuyển file' : `Di chuyển ${moveDialog.items.length} file` }}</h2>
+      <p v-if="moveDialog.items.length === 1" class="muted pl-target">{{ moveDialog.items[0].name }}</p>
+      <label class="move-label">Đến thư mục</label>
+      <select v-model="moveDialog.dest" class="field" @change="moveDestChanged">
+        <option v-for="o in folderOptions" :key="o.path" :value="o.path">{{ o.label }}</option>
+      </select>
+      <template v-if="moveDialog.conflicts">
+        <p class="alert warn">{{ moveDialog.conflicts.length }} file trùng tên với file đã có trong thư mục đích. Chưa file nào được chuyển. Chọn cách xử lý:</p>
+        <label class="check"><input v-model="moveDialog.mode" type="radio" value="suffix" /> Thêm hậu tố vào tên, ví dụ "ảnh (1).jpg"</label>
+        <label class="check"><input v-model="moveDialog.mode" type="radio" value="rename" /> Tự đặt tên mới</label>
+        <div class="move-conflicts">
+          <div v-for="c in moveDialog.conflicts" :key="c.id" class="move-conflict">
+            <span class="muted" :title="c.name">{{ c.name }} →</span>
+            <b v-if="moveDialog.mode === 'suffix'" :title="c.suggestion">{{ c.suggestion }}</b>
+            <span v-else class="rename-row">
+              <input v-model="c.base" class="field small-field" maxlength="200" spellcheck="false" @keyup.enter="submitMove" />
+              <span v-if="c.ext" class="rename-ext">{{ c.ext }}</span>
+            </span>
+          </div>
+        </div>
+      </template>
+      <p class="hint">File thường được chuyển trên ổ đĩa. File mã hóa vẫn nằm trong thư mục kho, chỉ đổi thư mục hiển thị (và thư mục nhận file khi xuất ra).</p>
+      <p v-if="error" class="alert error">{{ error }}</p>
+      <div class="modal-row">
+        <button class="btn" @click="moveDialog = null">Hủy</button>
+        <button class="btn primary" :disabled="busy" @click="submitMove"><Icon name="folder" :size="16" /> {{ busy ? 'Đang chuyển…' : 'Di chuyển' }}</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="folderDialog" class="modal-backdrop" @click.self="folderDialog = null">
+    <div class="modal small">
+      <h2 class="modal-title">{{ folderDialog.mode === 'create' ? 'Tạo thư mục' : 'Đổi tên thư mục' }}</h2>
+      <p class="muted pl-target">{{ folderDialog.mode === 'create' ? `Trong: ${folderDialog.path || folderName}` : folderDialog.path }}</p>
+      <input ref="folderInputEl" v-model="folderDialog.name" class="field" maxlength="120" spellcheck="false" placeholder="Tên thư mục" @keyup.enter="submitFolder" @keyup.esc="folderDialog = null" />
+      <p v-if="folderDialog.mode === 'rename'" class="hint">Thư mục trên ổ đĩa được đổi tên, và các file mã hóa từ thư mục này đi theo tên mới (khi xuất ra sẽ vào thư mục mới). Nếu đang phát video trong thư mục, hãy dừng trước.</p>
+      <p v-if="error" class="alert error">{{ error }}</p>
+      <div class="modal-row">
+        <button class="btn" @click="folderDialog = null">Hủy</button>
+        <button class="btn primary" :disabled="busy || !folderDialog.name.trim()" @click="submitFolder">
+          <Icon :name="folderDialog.mode === 'create' ? 'plus' : 'edit'" :size="16" /> {{ busy ? 'Đang xử lý…' : folderDialog.mode === 'create' ? 'Tạo' : 'Đổi tên' }}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="renameDialog" class="modal-backdrop" @click.self="renameDialog = null">
+    <div class="modal small">
+      <h2 class="modal-title">Đổi tên</h2>
+      <p class="muted pl-target">{{ renameDialog.item.name }}</p>
+      <div class="rename-row">
+        <input ref="renameInput" v-model="renameDialog.base" class="field" maxlength="200" spellcheck="false" @keyup.enter="submitRename" @keyup.esc="renameDialog = null" />
+        <span v-if="renameDialog.ext" class="rename-ext">{{ renameDialog.ext }}</span>
+      </div>
+      <p class="hint">{{ renameDialog.item.encrypted
+        ? 'Chỉ đổi tên hiển thị bên trong file mã hóa (tên file trên ổ đĩa vẫn ngẫu nhiên). Khi xuất ra file thường sẽ dùng tên mới.'
+        : 'File trên ổ đĩa được đổi tên ngay, trong cùng thư mục. Lượt thích, lượt xem và playlist được giữ nguyên.' }}</p>
+      <p v-if="error" class="alert error">{{ error }}</p>
+      <div class="modal-row">
+        <button class="btn" @click="renameDialog = null">Hủy</button>
+        <button class="btn primary" :disabled="busy || !renameDialog.base.trim()" @click="submitRename"><Icon name="edit" :size="16" /> {{ busy ? 'Đang đổi…' : 'Đổi tên' }}</button>
       </div>
     </div>
   </div>

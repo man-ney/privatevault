@@ -27,6 +27,7 @@
   --track: #ffffff1f;
   --radius: 12px;
   --top: 56px;
+  --mini-w: 400px; /* mini player width */
   --side: 240px;
   --rail: 72px;
   color-scheme: dark;
@@ -160,6 +161,8 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .card:hover .card-menu, .card-menu:focus-visible, .card-menu.open { opacity: 1; }
 .card-menu:hover { background: var(--hover); }
 .menu-pop { position: absolute; right: 0; top: 38px; z-index: 10; background: var(--surface-2); border-radius: 12px; padding: 8px 0; box-shadow: 0 8px 30px var(--shadow); min-width: 200px; }
+.menu-pop.up { top: auto; bottom: calc(100% + 2px); box-shadow: 0 -8px 30px var(--shadow); }
+.menu-pop[style*="max-height"] { overflow-y: auto; overscroll-behavior: contain; }
 .menu-pop button { width: 100%; display: flex; align-items: center; gap: 12px; border: 0; background: transparent; padding: 9px 16px; font-size: 14px; text-align: left; }
 .menu-pop button:hover { background: var(--hover); }
 
@@ -215,6 +218,23 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .switch input { accent-color: var(--accent); }
 
 /* ---------- job toast ---------- */
+/* ---------- mini player (home page, bottom-right corner, like YouTube) ---------- */
+.watch.mini { display: block; padding: 0; }
+.watch.mini .watch-main {
+  position: fixed; right: 16px; bottom: 16px; z-index: 45; width: var(--mini-w); max-width: calc(100vw - 32px);
+  background: var(--surface-2); border-radius: 12px; overflow: hidden; box-shadow: 0 10px 40px var(--shadow);
+}
+.watch.mini .watch-main > * { margin-left: 0 !important; margin-right: 0 !important; }
+.watch.mini .player { aspect-ratio: 16 / 9; height: auto; max-height: none; border-radius: 0; }
+.mini-info { display: flex; align-items: center; gap: 2px; padding: 8px 6px 8px 12px; }
+.mini-text { flex: 1; min-width: 0; cursor: pointer; }
+.mini-text strong, .mini-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-text strong { font-size: 14px; }
+.mini-text small { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.vp-mini .vp-row { height: 40px; }
+.vp-mini .vp-row .vp-group { flex: 1; justify-content: center; }
+.content.has-mini { padding-bottom: calc(var(--mini-w) * 9 / 16 + 100px); } /* last row can scroll above it */
+.job-toast.above-mini { bottom: calc(16px + var(--mini-w) * 9 / 16 + 76px); }
 .job-toast { position: fixed; right: 20px; bottom: 20px; z-index: 50; width: min(380px, calc(100vw - 32px)); background: var(--surface-2); border-radius: 14px; padding: 14px 16px; box-shadow: 0 10px 40px var(--shadow); display: grid; gap: 8px; }
 .job-head { display: flex; justify-content: space-between; align-items: center; }
 .bar { height: 5px; background: var(--track); border-radius: 3px; overflow: hidden; }
@@ -384,6 +404,12 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .tree-row.on { background: var(--surface-2); font-weight: 600; }
 .tree-root { padding-left: 12px; font-weight: 600; }
 .tree-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-actions { display: none; gap: 1px; }
+.tree-row:hover .tree-actions { display: flex; }
+.tree-row:hover .tree-actions + b { display: none; }
+.tree-actions button { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; display: grid; place-items: center; color: var(--muted); }
+.tree-actions button:hover { background: var(--surface-2); color: var(--text); }
+@media (hover: none) { .tree-row.on .tree-actions { display: flex; } .tree-row.on .tree-actions + b { display: none; } }
 .tree-row b { font-weight: 400; font-size: 12px; color: var(--muted); }
 .tree-caret { flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; display: grid; place-items: center; color: var(--muted); transition: transform .15s; }
 button.tree-caret:hover { background: var(--hover); color: var(--text); }
@@ -404,6 +430,14 @@ button.tree-caret:hover { background: var(--hover); color: var(--text); }
 .liked-mark { vertical-align: -2px; margin-left: 4px; color: #ff6b81; fill: #ff6b81; }
 .btn.liked { color: var(--liked); }
 .btn.liked svg { fill: currentColor; }
+.move-label { display: block; font-size: 13px; color: var(--muted); margin-bottom: -6px; }
+.move-conflicts { display: grid; gap: 6px; max-height: 240px; overflow: auto; }
+.move-conflict { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); align-items: center; gap: 8px; font-size: 13px; }
+.move-conflict > span, .move-conflict > b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.move-conflict .rename-row { min-width: 0; }
+.small-field { padding: 6px 9px; font-size: 13px; }
+.rename-row { display: flex; align-items: center; gap: 8px; }
+.rename-ext { color: var(--hint); font-size: 14px; white-space: nowrap; }
 .pl-target { margin-top: -6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pl-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; margin: 4px 0 12px; }
 .pl-list .check { padding: 6px 4px; border-radius: 8px; }
@@ -443,6 +477,7 @@ button.user-chip.open { background: var(--hover); }
 .btn.round { width: 36px; height: 36px; padding: 0; justify-content: center; border-radius: 50%; }
 .btn.round.open { background: var(--hover); }
 .more-wrap .menu-pop { top: 42px; min-width: 220px; }
+.more-wrap .menu-pop.up { top: auto; }
 
 /* ---------- light theme (default; dark is opt-in per user) ----------
    The video player keeps its dark look, like YouTube. */

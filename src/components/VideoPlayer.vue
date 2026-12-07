@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { revealMenu } from '../popup.js';
 import { formatDuration } from '../format.js';
 
 const props = defineProps({
@@ -10,8 +11,11 @@ const props = defineProps({
   autoNext: Boolean,
   theater: Boolean,
   audio: Boolean, // an audio file: the picture area shows a music icon and the title
+  // Mini player (bottom corner of the home page, like YouTube): only prev/play/next and the progress bar,
+  // and no keyboard shortcuts (the page underneath keeps its keys, e.g. Space scrolls).
+  mini: Boolean,
 });
-const emit = defineEmits(['next', 'prev', 'update:autoNext', 'toggle-theater']);
+const emit = defineEmits(['next', 'prev', 'update:autoNext', 'toggle-theater', 'playing']);
 
 // Per-viewer preferences; storage may be unavailable, so every access is guarded.
 const store = {
@@ -49,10 +53,19 @@ const bufferedEnd = ref(0);
 const volume = ref(Math.min(1, Math.max(0, Number(store.get('pv-volume', 1)) || 0)));
 const muted = ref(!!store.get('pv-muted', false));
 const rate = ref(SPEEDS.includes(store.get('pv-rate', 1)) ? store.get('pv-rate', 1) : 1);
-const loop = ref(false);
+// "Lặp lại" is remembered, and excludes auto-next: turning one on turns the other off.
+const loop = ref(!!store.get('pv-loop', false) && !props.autoNext);
 const fullscreen = ref(false);
 const controlsVisible = ref(true);
 const settings = ref(null); // null | 'main' | 'speed'
+const settingsEl = ref(null);
+watch(() => props.mini, (m) => {
+  if (!m) return;
+  settings.value = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+});
+// Scrolled down, the top of the player (and of this menu) can be under the sticky top bar: bring it into view.
+watch(settings, (v) => { if (v) nextTick(() => revealMenu(settingsEl.value)); });
 const hover = ref(null); // { x, width, time }
 const dragging = ref(null); // seconds, while dragging the scrubber
 const flash = ref(null); // { icon?, text?, key }
@@ -77,7 +90,12 @@ const rateLabel = (r) => (r === 1 ? 'Chuẩn' : String(r));
 watch(volume, (v) => { if (video.value) video.value.volume = v; store.set('pv-volume', v); });
 watch(muted, (v) => { if (video.value) video.value.muted = v; store.set('pv-muted', v); });
 watch(rate, (v) => { if (video.value) { video.value.playbackRate = v; video.value.defaultPlaybackRate = v; } store.set('pv-rate', v); });
-watch(loop, (v) => { if (video.value) video.value.loop = v; });
+watch(loop, (v) => {
+  if (video.value) video.value.loop = v;
+  store.set('pv-loop', v);
+  if (v && props.autoNext) emit('update:autoNext', false);
+});
+watch(() => props.autoNext, (v) => { if (v) loop.value = false; });
 watch(() => props.src, () => {
   wantAutoplay = true;
   // Switching videos is a user action (or follows one): try again with the user's own mute setting.
@@ -127,7 +145,8 @@ const onMeta = () => {
   duration.value = Number.isFinite(video.value.duration) ? video.value.duration : 0;
   tryAutoplay();
 };
-const onTime = () => { if (dragging.value === null) current.value = video.value.currentTime; updateBuffered(); };
+// Read from the event's element: a last "timeupdate" arrives after unmount, when the ref is already null.
+const onTime = (e) => { if (dragging.value === null) current.value = e.target.currentTime; updateBuffered(); };
 function updateBuffered() {
   const v = video.value, b = v?.buffered;
   if (!b) return;
@@ -135,6 +154,7 @@ function updateBuffered() {
   for (let i = 0; i < b.length; i++) if (b.start(i) <= v.currentTime + 0.5) end = Math.max(end, b.end(i));
   bufferedEnd.value = end;
 }
+watch(playing, (p) => emit('playing', p), { immediate: true });
 const onPlay = () => { playing.value = true; ended.value = false; poke(); };
 const onPause = () => { playing.value = false; controlsVisible.value = true; };
 const onEnded = () => {
@@ -353,6 +373,7 @@ function resetPreview() {
 
 // ---------- keyboard (YouTube-style shortcuts) ----------
 function onKey(e) {
+  if (props.mini) return;
   if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
   if (document.querySelector('.modal-backdrop')) return;
@@ -426,7 +447,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="wrap" :class="['vp', { 'vp-hidden': !showUI, 'vp-fs': fullscreen }]" @mousemove="poke" @mouseleave="onLeave" @touchstart.passive="poke">
+  <div ref="wrap" :class="['vp', { 'vp-hidden': !showUI, 'vp-fs': fullscreen, 'vp-mini': mini }]" @mousemove="poke" @mouseleave="onLeave" @touchstart.passive="poke">
     <video
       ref="video"
       :src="src"
@@ -455,7 +476,7 @@ onBeforeUnmount(() => {
       </svg>
       <span>{{ title }}</span>
     </div>
-    <div class="vp-surface" @click="onSurfaceClick" @dblclick="toggleFullscreen"></div>
+    <div class="vp-surface" @click="onSurfaceClick" @dblclick="!mini && toggleFullscreen()"></div>
     <div v-if="loading && !errorMsg && !ended" class="vp-spinner"></div>
     <button v-if="autoMuted" class="vp-unmute" @click.stop="unmuteAuto">
       <svg viewBox="0 0 24 24"><path :d="ICONS.mute" /></svg> Bấm để bật tiếng
@@ -500,13 +521,13 @@ onBeforeUnmount(() => {
             <svg viewBox="0 0 24 24"><path :d="ICONS[ended ? 'replay' : playing ? 'pause' : 'play']" /></svg>
           </button>
           <button v-if="hasNext" class="vp-btn" title="Video tiếp theo (Shift+N)" @click="emit('next')"><svg viewBox="0 0 24 24"><path :d="ICONS.next" /></svg></button>
-          <div class="vp-volume">
+          <div v-if="!mini" class="vp-volume">
             <button class="vp-btn" :title="muted || volume === 0 ? 'Bật tiếng (m)' : 'Tắt tiếng (m)'" @click="toggleMute"><svg viewBox="0 0 24 24"><path :d="ICONS[volumeIcon]" /></svg></button>
             <input v-model.number="volumeModel" class="vp-vol" type="range" min="0" max="1" step="0.01" aria-label="Âm lượng" :style="{ '--v': volumeModel * 100 + '%' }" />
           </div>
-          <span class="vp-time">{{ formatDuration(shown) || '0:00' }} <span>/ {{ formatDuration(duration) || '0:00' }}</span></span>
+          <span v-if="!mini" class="vp-time">{{ formatDuration(shown) || '0:00' }} <span>/ {{ formatDuration(duration) || '0:00' }}</span></span>
         </div>
-        <div class="vp-group">
+        <div v-if="!mini" class="vp-group">
           <label v-if="hasNext" class="vp-auto" title="Tự động phát video tiếp theo">
             <input type="checkbox" :checked="autoNext" @change="emit('update:autoNext', $event.target.checked)" />
             <span class="vp-switch"></span>
@@ -519,7 +540,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="settings" class="vp-menu" @click.stop>
+    <div v-if="settings" ref="settingsEl" class="vp-menu" @click.stop>
       <template v-if="settings === 'main'">
         <button @click="settings = 'speed'"><span>Tốc độ phát</span><b>{{ rateLabel(rate) }} ›</b></button>
         <button @click="loop = !loop"><span>Lặp lại</span><b>{{ loop ? 'Bật' : 'Tắt' }}</b></button>

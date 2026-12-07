@@ -10,6 +10,13 @@ const pvf = require('./pvfile.cjs');
 const exif = require('./exifthumb.cjs');
 const { UserData, GuestData, LIMITS: USER_LIMITS } = require('./userdata.cjs');
 let guestStore = null; // Promise<GuestData>, shared by all view-only sessions
+function openGuestStore() {
+  if (!guestStore) {
+    guestStore = GuestData.open(USERDATA_DIR);
+    guestStore.catch(() => { guestStore = null; });
+  }
+  return guestStore;
+}
 // Encrypted per-user data (likes, views, playlists). One opaque file per user, outside the media folders.
 const USERDATA_DIR = process.env.PVAULT_DATA_DIR
   || path.join(process.env.APPDATA || path.join(require('node:os').homedir(), '.config'), 'PrivateVault', 'userdata');
@@ -41,9 +48,12 @@ const MEDIA_BY_EXT = {
 };
 const SAFE_MIME = new Set(Object.values(MEDIA_BY_EXT));
 // Encrypted files for folder X go to one subfolder of X (unless X is itself a vault folder). Its name is chosen by
-// the user (menu → "Thư mục kho", saved encrypted per user); "PrivateVault" until then. The subfolder is recognised
+// the user (menu → "Thư mục kho", saved encrypted per user); "hfdata" until then. The subfolder is recognised
 // by its files' header, not by its name, so renaming it by hand does not lose anything.
-const VAULT_DIR = 'PrivateVault';
+// "PrivateVault" was the default name before; such folders are still recognised and renamed to the default
+// when a logged-in user who has not chosen a name opens the library.
+const VAULT_DIR = 'hfdata';
+const DEFAULT_VAULT_NAMES = [VAULT_DIR, 'PrivateVault'].map((n) => n.toLowerCase());
 const isVaultExt = (n) => pvf.EXTS.includes(path.extname(n).toLowerCase());
 const RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 function vaultNameArg(raw) {
@@ -54,7 +64,7 @@ function vaultNameArg(raw) {
   }
   return name;
 }
-const isVaultName = (name) => name.toLowerCase() === VAULT_DIR.toLowerCase();
+const isVaultName = (name) => DEFAULT_VAULT_NAMES.includes(name.toLowerCase());
 const isSkippedDir = (name) => name.startsWith('$') || name.startsWith('.') || name === 'System Volume Information';
 const FS_ERRORS = {
   ENOENT: 'Không tìm thấy đường dẫn.', EACCES: 'Không có quyền truy cập.', EPERM: 'Không có quyền truy cập.',
@@ -136,13 +146,7 @@ class Session {
   // Without a password this is the shared, unencrypted guest data instead.
   store() {
     if (this.locked) return Promise.reject(lockedError());
-    if (!this.password) {
-      if (!guestStore) {
-        guestStore = GuestData.open(USERDATA_DIR);
-        guestStore.catch(() => { guestStore = null; });
-      }
-      return guestStore;
-    }
+    if (!this.password) return openGuestStore();
     if (!this.userData) {
       const secret = kdfSecret(pvf.VERSION, this.username, this.password);
       this.userData = UserData.open(USERDATA_DIR, secret, this.username)
@@ -197,6 +201,16 @@ async function listPvf(dir) {
   }
 }
 
+// Finishes or undoes renames of encrypted files that were interrupted (crash, power loss): see pvf.rewriteMeta.
+async function recoverRenames(dir) {
+  let names;
+  try { names = await fs.readdir(dir); } catch { return; }
+  for (const n of names) {
+    if (!n.endsWith(pvf.JOURNAL_EXT)) continue;
+    await pvf.recoverMeta(path.join(dir, n.slice(0, -pvf.JOURNAL_EXT.length))).catch((e) => console.error(e));
+  }
+}
+
 // A subfolder holds encrypted files when one of its first few .pmhf/.pvf files has the PrivateVault header.
 async function containsPvf(dir) {
   const names = await listPvf(dir).catch(() => []);
@@ -220,6 +234,8 @@ async function findVaultDir(dir) {
 async function scanFolder(s, dir) {
   const isVaultDir = isVaultName(path.basename(dir));
   const sub = isVaultDir ? null : await findVaultDir(dir);
+  await recoverRenames(dir);
+  if (sub) await recoverRenames(sub);
   const direct = await listPvf(dir);
   const inSub = sub ? await listPvf(sub) : [];
   // Folders created by 0.2.0 keep encrypted files directly inside; keep writing there if no subfolder exists yet.
@@ -251,12 +267,16 @@ async function scanFolder(s, dir) {
   // Only salts of current-format (username + password) files are reused.
   const reusable = [...files.values()].find((f) => f.info.version === pvf.VERSION && f.info.kdf.N >= pvf.DEFAULT_KDF.N && f.info.kdf.r >= pvf.DEFAULT_KDF.r);
   if (reusable) s.writeKdf = reusable.info.kdf;
-  const folder = { path: dir, target, prefix, vaultExists, vaultError: '', files, locked, invalid, plain: new Map(), already: 0, usedDirs: new Map() };
-  const { items, already, usedDirs } = await scanPlain(folder);
+  const folder = { path: dir, target, prefix, vaultExists, vaultError: '', files, locked, invalid, plain: new Map(), already: 0, usedDirs: new Map(), dirs: [] };
+  applyPlain(folder, await scanPlain(folder));
+  return folder;
+}
+
+function applyPlain(folder, { items, already, usedDirs, dirs }) {
   folder.plain = new Map(items.map((i) => [i.id, i]));
   folder.already = already;
   folder.usedDirs = usedDirs;
-  return folder;
+  folder.dirs = dirs;
 }
 
 // ---------- vault folder name ----------
@@ -308,7 +328,10 @@ async function migrateVault(s, folder, name) {
 async function loadFolder(s, dir) {
   let folder = await scanFolder(s, dir);
   if (!s.password) return folder;
-  const r = await migrateVault(s, folder, await vaultNamePref(s).catch(() => undefined));
+  // Without a chosen name, an existing vault subfolder gets the default name ("PrivateVault" → "hfdata"), but a
+  // 0.2.0 library (files directly in the folder) is left as it is.
+  const pref = await vaultNamePref(s).catch(() => undefined);
+  const r = await migrateVault(s, folder, pref || (folder.target !== folder.path ? VAULT_DIR : undefined));
   if (r.changed) folder = await scanFolder(s, dir);
   folder.vaultError = r.error || '';
   return folder;
@@ -330,7 +353,8 @@ const sourceKey = (src) => `${src.name}|${src.size}|${Math.floor(src.mtimeMs)}`;
 async function scanPlain(folder, limit = 200000) {
   // Folder names in the library (outside the vault): the vault folder may not take one of them.
   const usedDirs = new Map();
-  if (isVaultName(path.basename(folder.path))) return { items: [], already: 0, usedDirs };
+  const dirs = []; // every folder of the library shown in the sidebar tree, empty ones included
+  if (isVaultName(path.basename(folder.path))) return { items: [], already: 0, usedDirs, dirs };
   const known = new Set();
   for (const f of folder.files.values()) if (f.meta.source) known.add(sourceKey(f.meta.source));
   const found = [];
@@ -345,6 +369,7 @@ async function scanPlain(folder, limit = 200000) {
         if (full === folder.target) continue;
         if (!usedDirs.has(e.name.toLowerCase())) usedDirs.set(e.name.toLowerCase(), rel ? `${rel}/${e.name}` : e.name);
         if (isSkippedDir(e.name) || isVaultName(e.name)) continue;
+        dirs.push(rel ? `${rel}/${e.name}` : e.name);
         await walk(full, rel ? `${rel}/${e.name}` : e.name);
       } else if (e.isFile() || e.isSymbolicLink()) {
         // Windows reports cloud files (OneDrive, iCloud Photos…) and other reparse points as links: the stat below
@@ -369,7 +394,7 @@ async function scanPlain(folder, limit = 200000) {
     if (known.has(sourceKey(source))) { already++; return; }
     items.push({ id: `p:${rel ? rel + '/' : ''}${name}`, full, album: rel, mime, source });
   });
-  return { items, already, usedDirs };
+  return { items, already, usedDirs, dirs };
 }
 
 // ---------- bulk encryption job (one at a time) ----------
@@ -446,7 +471,7 @@ async function runJob(s, folder, j, items) {
   j.current = '';
   if (!s.locked) {
     const fresh = await scanPlain(folder).catch(() => null);
-    if (fresh) { folder.plain = new Map(fresh.items.map((i) => [i.id, i])); folder.already = fresh.already; }
+    if (fresh) applyPlain(folder, fresh);
   }
   j.state = j.cancel || s.locked ? 'cancelled' : 'done';
 }
@@ -574,7 +599,7 @@ async function runExport(s, folder, j, entries) {
   j.current = '';
   if (!s.locked) {
     const fresh = await scanPlain(folder).catch(() => null);
-    if (fresh) { folder.plain = new Map(fresh.items.map((i) => [i.id, i])); folder.already = fresh.already; }
+    if (fresh) applyPlain(folder, fresh);
   }
   j.state = j.cancel || s.locked ? 'cancelled' : 'done';
 }
@@ -962,7 +987,7 @@ app.get('/api/files', requireFolder, (req, res) => {
   const f = session.folder;
   const files = [...[...f.files.values()].map(publicEntry), ...[...f.plain.values()].map(plainEntry)]
     .sort((a, b) => b.date.localeCompare(a.date));
-  res.json({ files, folder: folderSummary(session) });
+  res.json({ files, dirs: f.dirs, folder: folderSummary(session) });
 });
 
 app.post('/api/files', requireFolder, requirePassword, route(async (req, res) => {
@@ -991,6 +1016,269 @@ app.delete('/api/files/:id', requireFolder, route(async (req, res) => {
   await fs.unlink(entry.path);
   folder.files.delete(entry.id);
   res.json({ ok: true });
+}));
+
+// New name for a file, without its extension (the extension never changes, so the type stays the same).
+function fileBaseArg(raw) {
+  const n = String(raw ?? '').normalize('NFC').trim();
+  if (!n) throw new HttpError(400, 'Hãy nhập tên file.');
+  if ([...n].length > 200) throw new HttpError(400, 'Tên file tối đa 200 ký tự.');
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(n)) throw new HttpError(400, 'Tên file không được chứa các ký tự < > : " / \\ | ? *');
+  if (/[. ]$/.test(n) || n === '.' || n === '..' || WIN_RESERVED.test(n)) throw new HttpError(400, 'Tên file không hợp lệ.');
+  return n;
+}
+// Moves likes/views/playlist entries from one media key to another (a renamed plain file gets a new key).
+function moveKey(d, from, to) {
+  let changed = false;
+  if (from in d.likes) { d.likes[to] = d.likes[from]; delete d.likes[from]; changed = true; }
+  if (from in d.views) { d.views[to] = d.views[from]; delete d.views[from]; changed = true; }
+  for (const p of d.playlists) {
+    if (!p.items.includes(from)) continue;
+    p.items = [...new Set(p.items.map((k) => (k === from ? to : k)))];
+    changed = true;
+  }
+  return changed;
+}
+const refersTo = (d, k) => k in d.likes || k in d.views || d.playlists.some((p) => p.items.includes(k));
+async function moveKeyIn(store, from, to) {
+  if (refersTo(store.data, from)) await store.update((d) => { moveKey(d, from, to); });
+}
+// This user's data and (logged in) the shared guest data, which only ever refers to plain files.
+async function moveUserKeys(s, from, to) {
+  if (from === to) return;
+  await moveKeyIn(await s.store(), from, to).catch((e) => console.error(e));
+  if (s.password) await moveKeyIn(await openGuestStore(), from, to).catch((e) => console.error(e));
+}
+
+// Changes fields of an encrypted file's metadata ({ name } or { album }); the content is not touched.
+async function setMeta(s, entry, changes) {
+  const key = s.keyFn(await s.key(entry.info.kdf, entry.info.version));
+  const m = { ...entry.meta, ...changes };
+  const meta = {
+    name: m.name, mime: m.mime, size: m.size, addedAt: m.addedAt,
+    ...(m.album ? { album: m.album } : {}), ...(m.source ? { source: m.source } : {}),
+  };
+  try {
+    entry.info = await pvf.rewriteMeta(entry.path, entry.info, key(), meta);
+  } catch (e) {
+    if (e.code === 'EBUSY' || e.code === 'EPERM') throw new HttpError(409, 'File đang được chương trình khác mở. Hãy đóng nó rồi thử lại.');
+    throw e;
+  }
+  entry.meta = m;
+}
+
+// Renames a file; only the part before the extension changes.
+// Encrypted: the name inside the encrypted metadata (the file on disk keeps its random name). Its key for
+// likes/playlists comes from the original file, so it does not change.
+// Plain: the file on disk, in its own folder, never overwriting another file. Its key changes, so this user's
+// likes/views/playlists (and the shared guest data's) move to the new key.
+app.post('/api/files/rename', requireFolder, json, route(async (req, res) => {
+  if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
+  const s = session, folder = s.folder;
+  const id = String(req.body?.id ?? '');
+  const entry = folder.files.get(id);
+  const item = entry ? null : folder.plain.get(id);
+  if (!entry && !item) throw new HttpError(404, 'Không tìm thấy file. Hãy quét lại thư mục.');
+  const oldName = entry ? entry.meta.name : item.source.name;
+  const name = fileBaseArg(req.body?.name) + path.extname(oldName);
+  const me = async () => meView((await s.store()).data);
+  if (name === oldName) return res.json({ file: entry ? publicEntry(entry) : plainEntry(item), me: await me() });
+
+  if (entry) {
+    await setMeta(s, entry, { name });
+    return res.json({ file: publicEntry(entry), me: await me() });
+  }
+
+  const to = path.join(path.dirname(item.full), name);
+  // A change of case only ("a.jpg" → "A.jpg") is the same file on Windows.
+  if (name.toLowerCase() !== oldName.toLowerCase() && await pathExists(to)) {
+    throw new HttpError(409, `Thư mục đã có file tên "${name}".`);
+  }
+  try {
+    await fs.rename(item.full, to);
+  } catch (e) {
+    if (e.code === 'EBUSY' || e.code === 'EPERM') throw new HttpError(409, 'File đang được dùng (đang phát, hoặc chương trình khác đang mở). Hãy dừng/đóng nó rồi thử lại.');
+    throw e;
+  }
+  const st = await fs.stat(to);
+  const source = { name, size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
+  const renamed = { ...item, id: `p:${item.album ? `${item.album}/` : ''}${name}`, full: to, source };
+  folder.plain.delete(item.id);
+  folder.plain.set(renamed.id, renamed);
+  await moveUserKeys(s, mediaKey(item.source), mediaKey(source));
+  res.json({ file: plainEntry(renamed), me: await me() });
+}));
+
+// ---------- library folders (the sidebar tree): create, rename, delete ----------
+// A folder is a subfolder of the library on disk, and/or the "album" stored in the metadata of encrypted files
+// that came from it. Renaming changes both; deleting is only allowed when the folder holds nothing at all.
+// Logged in only: a guest does not see the encrypted files, so could not keep their albums in step.
+const underAlbum = (album, rel) => album === rel || (album || '').startsWith(rel + '/');
+function folderNameArg(raw, folder) {
+  const n = String(raw ?? '').normalize('NFC').trim();
+  if (!n) throw new HttpError(400, 'Hãy nhập tên thư mục.');
+  if ([...n].length > 120) throw new HttpError(400, 'Tên thư mục tối đa 120 ký tự.');
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(n)) throw new HttpError(400, 'Tên thư mục không được chứa các ký tự < > : " / \\ | ? *');
+  if (/[. ]$/.test(n) || WIN_RESERVED.test(n) || isSkippedDir(n)) throw new HttpError(400, 'Tên thư mục không hợp lệ.');
+  const vault = folder.target !== folder.path ? path.basename(folder.target).toLowerCase() : null;
+  if (isVaultName(n) || n.toLowerCase() === vault) throw new HttpError(400, 'Tên này đang dùng cho thư mục kho. Hãy chọn tên khác.');
+  return n;
+}
+// A folder of the library given by its path relative to the library ("Du lịch/2024"); '' (the root) only when allowed.
+function albumArg(folder, raw, { root = false } = {}) {
+  const rel = String(raw ?? '').normalize('NFC');
+  if (!rel) {
+    if (root) return { rel: '', full: folder.path };
+    throw new HttpError(400, 'Không đổi/xóa được thư mục gốc của thư viện.');
+  }
+  const parts = rel.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) throw new HttpError(400, 'Đường dẫn thư mục không hợp lệ.');
+  const known = folder.dirs.includes(rel) || [...folder.files.values()].some((e) => underAlbum(e.meta.album, rel));
+  if (!known) throw new HttpError(404, 'Không tìm thấy thư mục. Hãy quét lại.');
+  const full = path.join(folder.path, ...parts);
+  const inside = path.relative(folder.path, full);
+  if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) throw new HttpError(400, 'Đường dẫn thư mục không hợp lệ.');
+  return { rel, full };
+}
+const folderBusy = (e) => (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES'
+  ? new HttpError(409, 'Thư mục đang được dùng (video trong đó đang phát, hoặc File Explorer/chương trình khác đang mở nó). Hãy dừng/đóng rồi thử lại.')
+  : e);
+const folderRoute = (fn) => route(async (req, res) => {
+  if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
+  const s = session, folder = s.folder;
+  const result = await fn(s, folder, req.body || {});
+  if (s.folder === folder) applyPlain(folder, await scanPlain(folder)); // plain files' ids contain their folder
+  res.json(result);
+});
+
+app.post('/api/folders', requireFolder, requirePassword, json, folderRoute(async (s, folder, body) => {
+  const parent = albumArg(folder, body.parent, { root: true });
+  const name = folderNameArg(body.name, folder);
+  const rel = parent.rel ? `${parent.rel}/${name}` : name;
+  await fs.mkdir(parent.full, { recursive: true }); // the parent may exist only as an album of encrypted files
+  try { await fs.mkdir(path.join(parent.full, name)); } catch (e) {
+    if (e.code === 'EEXIST') throw new HttpError(409, `Đã có thư mục hoặc file tên "${name}" ở đây.`);
+    throw e;
+  }
+  return { path: rel };
+}));
+
+app.post('/api/folders/rename', requireFolder, requirePassword, json, folderRoute(async (s, folder, body) => {
+  const { rel, full } = albumArg(folder, body.path);
+  const name = folderNameArg(body.name, folder);
+  const parentRel = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+  const newRel = parentRel ? `${parentRel}/${name}` : name;
+  if (newRel === rel) return { path: rel, failed: [] };
+  const to = path.join(path.dirname(full), name);
+  // A change of case only ("anh" → "Anh") is the same folder on Windows.
+  if (newRel.toLowerCase() !== rel.toLowerCase() && await pathExists(to)) {
+    throw new HttpError(409, `Đã có thư mục hoặc file tên "${name}" ở đây.`);
+  }
+  if (await pathExists(full)) {
+    try { await fs.rename(full, to); } catch (e) { throw folderBusy(e); }
+  }
+  // Encrypted files from this folder (and its subfolders) follow it.
+  const failed = [];
+  for (const entry of folder.files.values()) {
+    if (!underAlbum(entry.meta.album, rel)) continue;
+    try { await setMeta(s, entry, { album: newRel + entry.meta.album.slice(rel.length) }); } catch (e) {
+      failed.push({ name: entry.meta.name, error: e.message });
+    }
+  }
+  return { path: newRel, failed };
+}));
+
+app.post('/api/folders/delete', requireFolder, requirePassword, json, folderRoute(async (s, folder, body) => {
+  const { rel, full } = albumArg(folder, body.path);
+  const media = [...folder.plain.values()].filter((i) => underAlbum(i.album, rel)).length
+    + [...folder.files.values()].filter((e) => underAlbum(e.meta.album, rel)).length;
+  if (media) throw new HttpError(409, `Thư mục còn ${media} ảnh/video/âm thanh. Chỉ xóa được thư mục rỗng.`);
+  if (folder.target.toLowerCase().startsWith(full.toLowerCase() + path.sep)) throw new HttpError(400, 'Thư mục này chứa thư mục kho.');
+  // Any other file (documents, hidden files…) also keeps the folder: nothing is ever deleted except empty folders.
+  const empties = [];
+  const walk = async (dir) => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (!e.isDirectory()) throw new HttpError(409, `Thư mục còn file "${path.relative(full, p)}". Chỉ xóa được thư mục rỗng.`);
+      await walk(p);
+    }
+    empties.push(dir); // children first
+  };
+  try { await walk(full); } catch (e) { if (e.code !== 'ENOENT') throw e; return { ok: true }; }
+  for (const d of empties) {
+    try { await fs.rmdir(d); } catch (e) { throw folderBusy(e); } // rmdir refuses a folder that is not empty
+  }
+  return { ok: true };
+}));
+
+// ---------- move files to another folder of the library ----------
+// Plain files are moved on disk; encrypted files get the new folder as their album (the .pmhf stays in the vault).
+// Name clashes in the destination (any file there, or an encrypted file already in that album; case-insensitive)
+// are checked for every file before anything moves. Unless told how to solve them, nothing moves and the clashes
+// come back (409 { conflicts }); the client then sends either onConflict: 'suffix' (" (1)", " (2)"… added) or
+// new names: { [id]: name without extension }.
+const withSuffix = (name, taken) => {
+  const ext = path.extname(name), base = name.slice(0, name.length - ext.length);
+  for (let i = 1; ; i++) { const n = `${base} (${i})${ext}`; if (!taken.has(n.toLowerCase())) return n; }
+};
+app.post('/api/files/move', requireFolder, requirePassword, json, folderRoute(async (s, folder, body) => {
+  const dest = albumArg(folder, body.dest, { root: true });
+  const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(String))] : [];
+  if (!ids.length || ids.length > 10000) throw new HttpError(400, 'Hãy chọn file cần di chuyển.');
+  const names = body.names && typeof body.names === 'object' ? body.names : {};
+  const suffix = body.onConflict === 'suffix';
+
+  // Names already used in the destination.
+  const taken = new Set();
+  try { for (const n of await fs.readdir(dest.full)) taken.add(n.toLowerCase()); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  for (const e of folder.files.values()) if ((e.meta.album || '') === dest.rel) taken.add(e.meta.name.toLowerCase());
+
+  const plan = [], conflicts = [];
+  let skipped = 0;
+  for (const id of ids) {
+    const entry = folder.files.get(id), item = entry ? null : folder.plain.get(id);
+    if (!entry && !item) throw new HttpError(404, 'Có file không còn trong thư viện. Hãy quét lại.');
+    const album = (entry ? entry.meta.album : item.album) || '';
+    const oldName = entry ? entry.meta.name : item.source.name;
+    if (album === dest.rel) { skipped++; continue; } // already there
+    let name = oldName;
+    if (Object.hasOwn(names, id)) name = fileBaseArg(names[id]) + path.extname(oldName);
+    if (taken.has(name.toLowerCase())) {
+      if (!suffix) { conflicts.push({ id, name, suggestion: withSuffix(name, taken) }); continue; }
+      name = withSuffix(name, taken);
+    }
+    taken.add(name.toLowerCase()); // two moved files may not take the same name either
+    plan.push({ entry, item, name });
+  }
+  if (conflicts.length) {
+    throw new HttpError(409, `${conflicts.length} file trùng tên với file đã có trong thư mục đích.`, { conflicts });
+  }
+
+  const moved = {}, failed = [];
+  for (const { entry, item, name } of plan) {
+    try {
+      if (entry) {
+        await setMeta(s, entry, { album: dest.rel, name });
+        moved[entry.id] = entry.id;
+        continue;
+      }
+      await fs.mkdir(dest.full, { recursive: true });
+      const to = path.join(dest.full, name);
+      if (await pathExists(to)) throw new Error(`Thư mục đích đã có "${name}".`); // appeared meanwhile
+      try { await fs.rename(item.full, to); } catch (e) {
+        if (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES') throw new Error('File đang được dùng (đang phát, hoặc chương trình khác đang mở).');
+        throw e;
+      }
+      moved[item.id] = `p:${dest.rel ? `${dest.rel}/` : ''}${name}`;
+      if (name !== item.source.name) {
+        const st = await fs.stat(to);
+        await moveUserKeys(s, mediaKey(item.source), mediaKey({ name, size: st.size, mtimeMs: Math.floor(st.mtimeMs) }));
+      }
+    } catch (e) {
+      failed.push({ name: entry ? entry.meta.name : item.source.name, error: FS_ERRORS[e.code] || e.message });
+    }
+  }
+  return { moved, failed, skipped, me: meView((await s.store()).data) };
 }));
 
 app.get('/api/media/:id', requireFolder, route(async (req, res) => {
