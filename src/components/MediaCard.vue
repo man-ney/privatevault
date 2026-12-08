@@ -4,6 +4,7 @@ import { placeMenu } from '../popup.js';
 import { thumbnail } from '../thumbs.js';
 import { formatDuration, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
 import Icon from './Icon.vue';
+import { canHover, isPhone } from '../phone.js';
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -32,7 +33,16 @@ const preview = ref(false);
 const animated = ref(false); // animated GIF/WebP/PNG/AVIF: plays on hover like a video
 const menu = ref(false);
 const menuEl = ref(null);
-const toggleMenu = () => { menu.value = !menu.value; if (menu.value) nextTick(() => placeMenu(menuEl.value)); };
+// On a phone the menu is a bottom sheet (teleported to <body>), so it needs no placement.
+const toggleMenu = () => { menu.value = !menu.value; if (menu.value && !isPhone.value) nextTick(() => placeMenu(menuEl.value)); };
+// "Channel" avatar like YouTube's mobile feed: the folder's first letter on a colour picked from its name.
+const avatar = computed(() => {
+  const name = (props.item.album || '').split('/').pop();
+  if (!name) return null;
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return { letter: [...name][0].toUpperCase(), color: `hsl(${h % 360} 42% 46%)` };
+});
 const kind = computed(() => kindOf(props.item));
 let observer = null, hoverTimer = null, request = null, onScreen = false, unmounted = false;
 
@@ -58,8 +68,9 @@ onMounted(() => {
 onBeforeUnmount(() => { unmounted = true; observer?.disconnect(); request?.release(); clearTimeout(hoverTimer); });
 
 // Hovering a video or animated-image card (grid or "Up next" list) plays a muted preview after a short delay.
-const enter = () => { if (kind.value === 'video' || animated.value) hoverTimer = setTimeout(() => { preview.value = true; }, 600); };
-const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.value = false; };
+const enter = () => { if (!canHover.value) return; if (kind.value === 'video' || animated.value) hoverTimer = setTimeout(() => { preview.value = true; }, 600); };
+// A tap on the bottom sheet also makes the card "lose the mouse": only close the menu that way with a real mouse.
+const leave = () => { clearTimeout(hoverTimer); preview.value = false; if (!isPhone.value) menu.value = false; };
 </script>
 
 <template>
@@ -77,19 +88,28 @@ const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.valu
       <span v-if="item.encrypted" class="lock-badge" title="Đã mã hóa"><Icon name="lock" :size="14" /></span>
     </div>
     <div class="card-body">
+      <div v-if="!compact" class="card-avatar" :style="avatar ? { background: avatar.color } : null">
+        <template v-if="avatar">{{ avatar.letter }}</template><Icon v-else name="folder" :size="16" />
+      </div>
       <div class="card-text">
         <div class="card-title" :title="item.name">{{ item.name }}</div>
-        <div class="card-meta">{{ item.album || 'Thư mục gốc' }}</div>
-        <div class="card-meta">
-          <!-- Like YouTube: "1,2 N lượt xem • 3 ngày trước"; the file size is in the tooltip -->
-          <span :title="formatSize(item.size)">{{ formatViews(views) }}</span> • {{ timeAgo(item.date) }}
-          <Icon v-if="liked" name="heart" :size="13" class="liked-mark" />
+        <!-- Two lines on a wide screen; one line "folder • views • time" on a phone -->
+        <div class="card-metas">
+          <div class="card-meta">{{ item.album || 'Thư mục gốc' }}</div>
+          <div class="card-meta">
+            <!-- Like YouTube: "1,2 N lượt xem • 3 ngày trước"; the file size is in the tooltip -->
+            <span :title="formatSize(item.size)">{{ formatViews(views) }}</span> • {{ timeAgo(item.date) }}
+            <Icon v-if="liked" name="heart" :size="13" class="liked-mark" />
+          </div>
         </div>
       </div>
       <!-- ⋮ menu sits to the right of the title, like YouTube -->
       <div v-if="!selecting" class="card-actions">
         <button :class="['card-menu', { open: menu }]" title="Tùy chọn" @click.stop="toggleMenu"><Icon name="more" :size="20" /></button>
-        <div v-if="menu" ref="menuEl" class="menu-pop" @click.stop>
+        <Teleport to="body" :disabled="!isPhone">
+        <div v-if="menu && isPhone" class="sheet-scrim" @click.stop="menu = false"></div>
+        <div v-if="menu" ref="menuEl" :class="['menu-pop', { sheet: isPhone }]" @click.stop>
+          <div v-if="isPhone" class="sheet-title">{{ item.name }}</div>
           <button @click="menu = false; emit('save', item)"><Icon name="playlist" :size="16" /> Lưu vào playlist</button>
           <button v-if="inPlaylist" @click="menu = false; emit('unlist', item)"><Icon name="close" :size="16" /> Xóa khỏi playlist này</button>
           <button v-if="selectable" @click="menu = false; emit('select-start', item)"><Icon name="select" :size="16" /> Chọn</button>
@@ -99,6 +119,7 @@ const leave = () => { clearTimeout(hoverTimer); preview.value = false; menu.valu
           <button v-if="item.encrypted" @click="menu = false; emit('export', item)"><Icon name="download" :size="16" /> Xuất ra file thường</button>
           <button v-if="item.encrypted" @click="menu = false; emit('remove', item)"><Icon name="trash" :size="16" /> Xóa file mã hóa</button>
         </div>
+        </Teleport>
       </div>
     </div>
   </article>

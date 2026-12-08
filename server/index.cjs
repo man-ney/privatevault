@@ -9,6 +9,7 @@ const { pipeline } = require('node:stream/promises');
 const pvf = require('./pvfile.cjs');
 const exif = require('./exifthumb.cjs');
 const { UserData, GuestData, LIMITS: USER_LIMITS } = require('./userdata.cjs');
+const remote = require('./remote.cjs');
 let guestStore = null; // Promise<GuestData>, shared by all view-only sessions
 function openGuestStore() {
   if (!guestStore) {
@@ -36,9 +37,31 @@ const app = express();
 const PORT = Number(process.env.PVAULT_PORT || 43127);
 const HOST = '127.0.0.1';
 const DEV = process.argv.includes('--dev');
-const TOKEN = crypto.randomBytes(32).toString('hex');
 const ALLOWED_HOSTS = new Set([`${HOST}:${PORT}`, `localhost:${PORT}`]);
 const ALLOWED_ORIGINS = new Set([`http://${HOST}:${PORT}`, `http://localhost:${PORT}`, ...(DEV ? ['http://127.0.0.1:5173'] : [])]);
+// Remote access (see server/remote.cjs and README "Xem từ xa"). Hosts come from PVAULT_REMOTE_HOSTS and, with
+// --remote, from `tailscale status`. PVAULT_REMOTE_USERS optionally limits remote requests to these tailnet logins.
+const REMOTE = process.argv.includes('--remote');
+const REMOTE_HOSTS = new Set();
+const REMOTE_USERS = new Set(remote.list(process.env.PVAULT_REMOTE_USERS));
+function allowRemoteHost(h) {
+  if (!h || REMOTE_HOSTS.has(h)) return;
+  REMOTE_HOSTS.add(h);
+  ALLOWED_HOSTS.add(h).add(`${h}:443`);
+  ALLOWED_ORIGINS.add(`https://${h}`);
+  console.log(`Truy cập từ xa: https://${h}`);
+}
+remote.list(process.env.PVAULT_REMOTE_HOSTS).forEach(allowRemoteHost);
+const remoteReady = REMOTE
+  ? remote.tailscaleDnsName().then((h) => {
+    if (h) allowRemoteHost(h);
+    else console.warn('Không tìm thấy Tailscale (chưa cài hoặc chưa đăng nhập). Chỉ dùng được trên máy này.');
+    return h;
+  })
+  : Promise.resolve(null);
+// A request came through Tailscale Serve: by its Host, or by the headers the proxy adds (in case Host is rewritten).
+const isRemoteRequest = (req) => REMOTE_HOSTS.has(String(req.headers.host || '').toLowerCase().replace(/:443$/, ''))
+  || req.headers['tailscale-user-login'] != null || req.headers['x-forwarded-for'] != null;
 const MEDIA_BY_EXT = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp',
   '.avif': 'image/avif', '.bmp': 'image/bmp', '.heic': 'image/heic', '.heif': 'image/heif', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
@@ -97,7 +120,7 @@ function kdfSecret(version, username, password) {
   return Buffer.concat([Buffer.from('PVF-USER-v2'), len, user, password]);
 }
 
-// One logged-in user at a time. The password stays in memory (as a Buffer we can wipe) because
+// One session per device (see "devices" below). The password stays in memory (as a Buffer we can wipe) because
 // files encrypted in different sessions use different salts and need their own derived keys.
 // A session without a password (password === null) only sees unencrypted media.
 class Session {
@@ -115,6 +138,7 @@ class Session {
     this.lastSeen = null; // set by the first /api/ping; until then the "tabs closed" rule is off
     this.idleMs = IDLE_DEFAULT_MS;
     this.autoLocked = null; // on the guest session that replaced an auto-locked one: 'idle' | 'closed'
+    this.job = null; // this session's last encrypt/export job (see `job` for the one running on the computer)
   }
   key(kdf, version = pvf.VERSION) {
     if (this.locked) return Promise.reject(lockedError());
@@ -171,9 +195,51 @@ class Session {
     this.folder = null;
     this.userData?.then((store) => store.close(), () => {});
     this.userData = null;
+    if (this.job?.state === 'running') this.job.cancel = true;
   }
 }
-let session = null;
+
+// ---------- devices ----------
+// Each browser (this PC, a phone over Tailscale…) is a device with its own session: logging in, logging out,
+// auto-lock and the open folder apply to that device only. A device is recognised by an HttpOnly cookie, so the
+// tabs of one browser share it and it survives a reload. /api/bootstrap gives the page its device's API token,
+// which every other request must carry (header, or ?token= for <img>/<video>) together with the same cookie.
+const DEVICE_COOKIE = 'pv_device';
+const DEVICE_TTL_MS = Number(process.env.PVAULT_DEVICE_TTL_MS) || 12 * 3600e3; // forgotten after this long unused
+const MAX_DEVICES = 200;
+const devices = new Map(); // cookie value → { id, token, session, lastRequest }
+const byToken = new Map(); // token → device
+function readCookie(req) {
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === DEVICE_COOKIE) return part.slice(i + 1).trim();
+  }
+  return '';
+}
+function dropDevice(dev) {
+  dev.session?.lock();
+  dev.session = null;
+  devices.delete(dev.id);
+  byToken.delete(dev.token);
+}
+function deviceFor(req, res) {
+  let dev = devices.get(readCookie(req));
+  if (!dev) {
+    if (devices.size >= MAX_DEVICES) { // forget the least recently used device that is not logged in
+      const old = [...devices.values()].filter((d) => !d.session?.password).sort((a, b) => a.lastRequest - b.lastRequest)[0];
+      if (!old) throw new HttpError(503, 'Quá nhiều thiết bị đang đăng nhập.');
+      dropDevice(old);
+    }
+    dev = { id: crypto.randomBytes(32).toString('hex'), token: crypto.randomBytes(32).toString('hex'), session: null, lastRequest: Date.now() };
+    devices.set(dev.id, dev);
+    byToken.set(dev.token, dev);
+    // No Max-Age: the browser forgets it when closed. Secure over Tailscale Serve (https).
+    res.setHeader('Set-Cookie', `${DEVICE_COOKIE}=${dev.id}; Path=/; HttpOnly; SameSite=Strict${isRemoteRequest(req) ? '; Secure' : ''}`);
+  }
+  return dev;
+}
+// Throws when the device's session was locked or replaced while a request was waiting.
+function stillCurrent(req, s) { if (req.dev.session !== s) throw lockedError(); }
 
 const route = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((err) => sendError(res, err));
 function sendError(res, err) {
@@ -397,8 +463,8 @@ async function scanPlain(folder, limit = 200000) {
   return { items, already, usedDirs, dirs };
 }
 
-// ---------- bulk encryption job (one at a time) ----------
-let job = null;
+// ---------- bulk encryption job (one at a time on this computer, whatever the device) ----------
+let job = null; // the most recent job; each session also keeps its own (s.job), which is the one it sees
 const jobView = (j) => j && {
   kind: j.kind || 'encrypt', done: j.kind === 'export' ? j.exported : j.encrypted, skipped: j.skipped || 0,
   deleteEncrypted: !!j.deleteEncrypted,
@@ -640,7 +706,11 @@ const plainStats = (items) => ({
   audios: items.filter((i) => i.mime.startsWith('audio/')).length,
   bytes: items.reduce((n, i) => n + i.source.size, 0),
 });
+// Any job on this computer: blocks changes to files and folders on disk from every device.
 const jobRunning = () => job?.state === 'running';
+// This session's own job: blocks replacing the folder object the job is writing into.
+const ownJobRunning = (s) => s.job?.state === 'running';
+const busyJob = () => new HttpError(409, 'Đang mã hóa hàng loạt. Hãy chờ xong hoặc hủy trước khi đổi thư mục.');
 
 function parseRange(header, total) {
   const m = /^bytes=(\d*)-(\d*)$/.exec(header);
@@ -685,46 +755,63 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  if (REMOTE_USERS.size && isRemoteRequest(req)
+    && !REMOTE_USERS.has(String(req.headers['tailscale-user-login'] || '').toLowerCase())) {
+    return res.status(403).end('Forbidden');
+  }
   if (req.path.startsWith('/api/')) {
-    if (!ALLOWED_HOSTS.has(req.headers.host)) return res.status(403).end('Invalid host');
+    if (!ALLOWED_HOSTS.has(String(req.headers.host || '').toLowerCase())) return res.status(403).end('Invalid host');
     const origin = req.headers.origin;
     if (origin && !ALLOWED_ORIGINS.has(origin)) return res.status(403).end('Invalid origin');
-    if (req.path !== '/api/bootstrap' && req.headers['x-pvault-token'] !== TOKEN && req.query.token !== TOKEN) {
-      return res.status(403).json({ error: 'Token không hợp lệ. Hãy tải lại trang.' });
-    }
-    if (session) {
-      // Lock an overdue session before this request could refresh it: after the PC sleeps, the watchdog
-      // may not have run yet when the first request arrives.
-      checkAutoLock();
-      // Only actions count as activity. GETs (thumbnails, media streams, a looping hover preview…) happen
-      // by themselves; a video the user is watching is reported by the page's ping instead.
-      if (req.method !== 'GET' && !PASSIVE_PATHS.has(req.path)) session.lastActive = Date.now();
+    if (req.path !== '/api/bootstrap') {
+      const t = req.headers['x-pvault-token'] || req.query.token;
+      const dev = typeof t === 'string' ? byToken.get(t) : null;
+      if (!dev || readCookie(req) !== dev.id) return res.status(403).json({ error: 'Token không hợp lệ. Hãy tải lại trang.' });
+      req.dev = dev;
+      dev.lastRequest = Date.now();
+      if (dev.session) {
+        // Lock an overdue session before this request could refresh it: after the PC sleeps, the watchdog
+        // may not have run yet when the first request arrives.
+        checkAutoLock(dev);
+        // Only actions count as activity. GETs (thumbnails, media streams, a looping hover preview…) happen
+        // by themselves; a video the user is watching is reported by the page's ping instead.
+        if (req.method !== 'GET' && !PASSIVE_PATHS.has(req.path)) dev.session.lastActive = Date.now();
+      }
     }
   }
   next();
 });
 const json = express.json({ limit: '64kb' });
-const requireSession = (req, res, next) => (session ? next() : res.status(401).json({ error: 'Chưa đăng nhập.' }));
+// These put the device's session in req.s.
+const requireSession = (req, res, next) => {
+  req.s = req.dev.session;
+  return req.s ? next() : res.status(401).json({ error: 'Chưa đăng nhập.' });
+};
 const requireFolder = (req, res, next) => {
-  if (!session) return res.status(401).json({ error: 'Chưa đăng nhập.' });
-  if (!session.folder) return res.status(409).json({ error: 'Chưa chọn thư mục.' });
+  req.s = req.dev.session;
+  if (!req.s) return res.status(401).json({ error: 'Chưa đăng nhập.' });
+  if (!req.s.folder) return res.status(409).json({ error: 'Chưa chọn thư mục.' });
   next();
 };
-const requirePassword = (req, res, next) => (session?.password ? next() : sendError(res, passwordRequired()));
+const requirePassword = (req, res, next) => (req.dev.session?.password ? next() : sendError(res, passwordRequired()));
 
 // ---------- session ----------
-app.get('/api/bootstrap', (req, res) => {
+app.get('/api/bootstrap', route(async (req, res) => {
+  const dev = deviceFor(req, res);
+  dev.lastRequest = Date.now();
+  if (dev.session) checkAutoLock(dev);
+  const s = dev.session;
   res.json({
-    token: TOKEN, loggedIn: !!session, hasPassword: !!session?.password, username: session?.username || null,
-    folder: session ? folderSummary(session) : null, job: session ? jobView(job) : null,
-    autoLocked: session?.autoLocked || null,
+    token: dev.token, loggedIn: !!s, hasPassword: !!s?.password, username: s?.username || null,
+    folder: s ? folderSummary(s) : null, job: s ? jobView(s.job) : null,
+    autoLocked: s?.autoLocked || null,
   });
-  if (session) session.autoLocked = null; // reported once
-});
+  if (s) s.autoLocked = null; // reported once
+}));
 
 // Heartbeat from each open page (every ~30 s). `active`: the user did something or a video is playing.
 app.post('/api/ping', requireSession, json, (req, res) => {
-  const s = session;
+  const s = req.s;
   s.lastSeen = Date.now();
   if (req.body?.active === true) s.lastActive = s.lastSeen;
   res.json({ hasPassword: !!s.password, idleMs: s.idleMs, autoLocked: s.autoLocked });
@@ -745,36 +832,36 @@ app.post('/api/login', json, route(async (req, res) => {
   if (password && [...password].length < 12) throw new HttpError(400, 'Mật khẩu cần ít nhất 12 ký tự.');
   if (password.length > 1024) throw new HttpError(400, 'Mật khẩu quá dài.');
 
-  if (!session) {
-    session = new Session(username, password || null);
-    if (password) loadSettings(session);
-    return res.json({ ok: true, hasPassword: !!password, username: session.username });
+  const dev = req.dev;
+  if (!dev.session) {
+    const s = dev.session = new Session(username, password || null);
+    if (password) loadSettings(dev, s);
+    return res.json({ ok: true, hasPassword: !!password, username: s.username });
   }
-  if (session.password) throw new HttpError(409, 'Đã đăng nhập. Hãy đăng xuất trước.');
+  if (dev.session.password) throw new HttpError(409, 'Đã đăng nhập. Hãy đăng xuất trước.');
   if (!password) throw new HttpError(400, 'Hãy nhập tên người dùng và mật khẩu.');
-  const s = session;
+  const s = dev.session;
   s.setCredentials(username, password);
   s.lastActive = Date.now();
-  loadSettings(s);
+  loadSettings(dev, s);
   if (s.folder) {
     const folder = await loadFolder(s, s.folder.path);
-    if (s !== session) throw lockedError();
+    stillCurrent(req, s);
     s.folder = folder;
   }
   res.json({ ok: true, hasPassword: true, username: s.username, folder: folderSummary(s) });
 }));
 
 app.post('/api/confirm', requireSession, requirePassword, json, route(async (req, res) => {
-  if (!session.matches(req.body?.password ?? '')) throw new HttpError(400, 'Mật khẩu nhập lại không khớp với mật khẩu đăng nhập.');
-  session.confirmed = true;
-  res.json({ ok: true, folder: folderSummary(session) });
+  if (!req.s.matches(req.body?.password ?? '')) throw new HttpError(400, 'Mật khẩu nhập lại không khớp với mật khẩu đăng nhập.');
+  req.s.confirmed = true;
+  res.json({ ok: true, folder: folderSummary(req.s) });
 }));
 
+// Logs this device out (cancelling its job, if any). Other devices stay as they are.
 app.post('/api/lock', (req, res) => {
-  session?.lock();
-  session = null;
-  if (job) job.cancel = true;
-  job = null;
+  req.dev.session?.lock();
+  req.dev.session = null;
   res.json({ ok: true });
 });
 
@@ -804,34 +891,34 @@ app.post('/api/fs/mkdir', requireSession, json, route(async (req, res) => {
 
 // ---------- open folder ----------
 app.post('/api/folder', requireSession, json, route(async (req, res) => {
-  if (jobRunning()) throw new HttpError(409, 'Đang mã hóa hàng loạt. Hãy chờ xong hoặc hủy trước khi đổi thư mục.');
+  const s = req.s;
+  if (ownJobRunning(s)) throw busyJob();
   const dir = absoluteDir(req.body?.path);
   const stat = await fs.stat(dir);
   if (!stat.isDirectory()) throw new HttpError(400, 'Đường dẫn không phải thư mục.');
-  const s = session;
   const folder = await loadFolder(s, dir);
-  if (s !== session) throw lockedError();
+  stillCurrent(req, s);
   s.folder = folder;
   res.json(folderSummary(s));
 }));
 
 app.post('/api/folder/rescan', requireFolder, route(async (req, res) => {
-  const s = session;
-  if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi quét lại.');
+  const s = req.s;
+  if (ownJobRunning(s)) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi quét lại.');
   const folder = await loadFolder(s, s.folder.path);
-  if (s !== session) throw lockedError();
+  stillCurrent(req, s);
   s.folder = folder;
   res.json(folderSummary(s));
 }));
 
 app.post('/api/folder/close', requireSession, (req, res) => {
-  if (jobRunning()) return res.status(409).json({ error: 'Đang mã hóa hàng loạt. Hãy chờ xong hoặc hủy trước khi đổi thư mục.' });
-  session.folder = null;
+  if (ownJobRunning(req.s)) return sendError(res, busyJob());
+  req.s.folder = null;
   res.json({ ok: true });
 });
 
 app.get('/api/folder/plain', requireFolder, (req, res) => {
-  const f = session.folder;
+  const f = req.s.folder;
   res.json({ ...plainStats([...f.plain.values()]), already: f.already, target: f.target });
 });
 
@@ -839,7 +926,7 @@ app.get('/api/folder/plain', requireFolder, (req, res) => {
 // A name already used by another folder or file in this library is refused.
 app.post('/api/vault', requireFolder, requirePassword, json, route(async (req, res) => {
   if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   const name = vaultNameArg(req.body?.name);
   if (!isVaultName(path.basename(folder.path))) {
     const own = folder.vaultExists && folder.target !== folder.path ? folder.target : null;
@@ -849,7 +936,7 @@ app.post('/api/vault', requireFolder, requirePassword, json, route(async (req, r
   const store = await s.store();
   await store.update((d) => { d.settings.vaultName = name; });
   const fresh = await loadFolder(s, folder.path);
-  if (s !== session) throw lockedError();
+  stillCurrent(req, s);
   s.folder = fresh;
   res.json({ folder: folderSummary(s), me: meView(store.data) });
 }));
@@ -857,7 +944,7 @@ app.post('/api/vault', requireFolder, requirePassword, json, route(async (req, r
 // Encrypts all plaintext media (or only `ids`, when given) into the vault subfolder as a background job.
 app.post('/api/encrypt-all', requireFolder, requirePassword, json, route(async (req, res) => {
   if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ mã hóa chạy.');
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   if (folderSummary(s).needsConfirm) throw new HttpError(409, 'Cần nhập lại mật khẩu trước khi mã hóa file đầu tiên.', { needsConfirm: true });
   const { items: fresh } = await scanPlain(folder);
   const wanted = Array.isArray(req.body?.ids) ? new Set(req.body.ids.map(String)) : null;
@@ -868,7 +955,7 @@ app.post('/api/encrypt-all', requireFolder, requirePassword, json, route(async (
     bytesDone: 0, bytesTotal: items.reduce((n, i) => n + i.source.size, 0),
     deleteOriginals: req.body?.deleteOriginals === true, target: folder.target, errors: [], cancel: false,
   };
-  job = j;
+  job = s.job = j;
   runJob(s, folder, j, items).catch((e) => { j.state = 'error'; j.current = ''; j.errors.push({ name: '', error: e.message }); });
   res.json(jobView(j));
 }));
@@ -878,7 +965,7 @@ app.post('/api/encrypt-all', requireFolder, requirePassword, json, route(async (
 // the written file has been read back and matches.
 app.post('/api/export', requireFolder, requirePassword, json, route(async (req, res) => {
   if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ khác chạy.');
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   const all = [...folder.files.values()];
   const wanted = Array.isArray(req.body?.ids) ? new Set(req.body.ids.map(String)) : null;
   const entries = wanted ? all.filter((e) => wanted.has(e.id)) : all;
@@ -888,7 +975,7 @@ app.post('/api/export', requireFolder, requirePassword, json, route(async (req, 
     current: '', bytesDone: 0, bytesTotal: entries.reduce((n, e) => n + e.meta.size, 0),
     deleteEncrypted: req.body?.deleteEncrypted === true, deleteOriginals: false, target: folder.path, errors: [], cancel: false,
   };
-  job = j;
+  job = s.job = j;
   runExport(s, folder, j, entries).catch((e) => { j.state = 'error'; j.current = ''; j.errors.push({ name: '', error: e.message }); });
   res.json(jobView(j));
 }));
@@ -917,12 +1004,12 @@ const trimMap = (map, max, time) => {
   keys.sort((a, b) => time(map[a]) - time(map[b])).slice(0, keys.length - max).forEach((k) => delete map[k]);
 };
 const meRoute = (fn) => route(async (req, res) => {
-  const store = await session.store();
+  const store = await req.s.store();
   res.json(meView(await store.update((d) => fn(d, req))));
 });
 
 app.get('/api/me', requireSession, route(async (req, res) => {
-  res.json(meView((await session.store()).data));
+  res.json(meView((await req.s.store()).data));
 }));
 app.post('/api/me/like', requireSession, json, meRoute((d, req) => {
   const key = mediaKeyArg(req.body?.key);
@@ -939,7 +1026,7 @@ app.post('/api/me/settings', requireSession, json, meRoute((d, req) => {
   const body = req.body || {};
   if (body.idleMinutes === undefined && body.theme === undefined) throw new HttpError(400, 'Không có thiết lập nào.');
   if (body.theme !== undefined && !THEMES.includes(body.theme)) throw new HttpError(400, 'Giao diện không hợp lệ.');
-  if (body.idleMinutes !== undefined && !session.password) throw passwordRequired();
+  if (body.idleMinutes !== undefined && !req.s.password) throw passwordRequired();
   let m;
   if (body.idleMinutes !== undefined) {
     m = Number(body.idleMinutes);
@@ -948,8 +1035,8 @@ app.post('/api/me/settings', requireSession, json, meRoute((d, req) => {
   if (body.theme !== undefined) d.settings.theme = body.theme;
   if (m !== undefined) {
     d.settings.idleMinutes = m;
-    session.idleMs = m * 60000;
-    session.lastActive = Date.now();
+    req.s.idleMs = m * 60000;
+    req.s.lastActive = Date.now();
   }
 }));
 app.post('/api/me/views/clear', requireSession, meRoute((d) => { d.views = {}; }));
@@ -975,23 +1062,23 @@ app.post('/api/me/playlists/:id/items', requireSession, json, meRoute((d, req) =
   }
 }));
 
-app.get('/api/job', requireSession, (req, res) => res.json(jobView(job)));
+app.get('/api/job', requireSession, (req, res) => res.json(jobView(req.s.job)));
 app.post('/api/job/cancel', requireSession, (req, res) => {
-  if (jobRunning()) job.cancel = true;
-  res.json(jobView(job));
+  if (ownJobRunning(req.s)) req.s.job.cancel = true;
+  res.json(jobView(req.s.job));
 });
 
 // ---------- files ----------
 // Encrypted files that open with this password plus ordinary images/videos/audio, newest first.
 app.get('/api/files', requireFolder, (req, res) => {
-  const f = session.folder;
+  const f = req.s.folder;
   const files = [...[...f.files.values()].map(publicEntry), ...[...f.plain.values()].map(plainEntry)]
     .sort((a, b) => b.date.localeCompare(a.date));
-  res.json({ files, dirs: f.dirs, folder: folderSummary(session) });
+  res.json({ files, dirs: f.dirs, folder: folderSummary(req.s) });
 });
 
 app.post('/api/files', requireFolder, requirePassword, route(async (req, res) => {
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   if (folderSummary(s).needsConfirm) throw new HttpError(409, 'Cần nhập lại mật khẩu trước khi mã hóa file đầu tiên.', { needsConfirm: true });
 
   let name;
@@ -1009,13 +1096,35 @@ app.post('/api/files', requireFolder, requirePassword, route(async (req, res) =>
 }));
 
 app.delete('/api/files/:id', requireFolder, route(async (req, res) => {
-  const folder = session.folder;
+  const folder = req.s.folder;
   if (folder.plain.has(req.params.id)) throw new HttpError(400, 'App chỉ xóa file đã mã hóa. File thường hãy xóa bằng File Explorer.');
   const entry = folder.files.get(req.params.id);
   if (!entry) throw new HttpError(404, 'Không tìm thấy file.');
   await fs.unlink(entry.path);
   folder.files.delete(entry.id);
   res.json({ ok: true });
+}));
+
+// Deletes several encrypted files at once. Plain files are never deleted by the app (same rule as above).
+app.post('/api/files/delete', requireFolder, json, route(async (req, res) => {
+  if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
+  const folder = req.s.folder;
+  const ids = Array.isArray(req.body?.ids) ? [...new Set(req.body.ids.map(String))] : [];
+  if (!ids.length || ids.length > 10000) throw new HttpError(400, 'Hãy chọn file cần xóa.');
+  const deleted = [], failed = [];
+  let skipped = 0;
+  for (const id of ids) {
+    const entry = folder.files.get(id);
+    if (!entry) { skipped++; continue; } // plain file or already gone
+    try {
+      await fs.unlink(entry.path);
+    } catch (e) {
+      if (e.code !== 'ENOENT') { failed.push({ id, name: entry.meta.name, error: e.code === 'EBUSY' || e.code === 'EPERM' ? 'đang được dùng' : e.message }); continue; }
+    }
+    folder.files.delete(id);
+    deleted.push(id);
+  }
+  res.json({ deleted, failed, skipped });
 }));
 
 // New name for a file, without its extension (the extension never changes, so the type stays the same).
@@ -1074,7 +1183,7 @@ async function setMeta(s, entry, changes) {
 // likes/views/playlists (and the shared guest data's) move to the new key.
 app.post('/api/files/rename', requireFolder, json, route(async (req, res) => {
   if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   const id = String(req.body?.id ?? '');
   const entry = folder.files.get(id);
   const item = entry ? null : folder.plain.get(id);
@@ -1145,7 +1254,7 @@ const folderBusy = (e) => (e.code === 'EBUSY' || e.code === 'EPERM' || e.code ==
   : e);
 const folderRoute = (fn) => route(async (req, res) => {
   if (jobRunning()) throw new HttpError(409, 'Đang có tác vụ chạy. Hãy chờ xong rồi thử lại.');
-  const s = session, folder = s.folder;
+  const s = req.s, folder = s.folder;
   const result = await fn(s, folder, req.body || {});
   if (s.folder === folder) applyPlain(folder, await scanPlain(folder)); // plain files' ids contain their folder
   res.json(result);
@@ -1282,7 +1391,7 @@ app.post('/api/files/move', requireFolder, requirePassword, json, folderRoute(as
 }));
 
 app.get('/api/media/:id', requireFolder, route(async (req, res) => {
-  const s = session;
+  const s = req.s;
   const entry = s.folder.files.get(req.params.id);
   const plainItem = entry ? null : s.folder.plain.get(req.params.id);
   if (!entry && !plainItem) throw new HttpError(404, 'Không tìm thấy file.');
@@ -1322,7 +1431,7 @@ app.get('/api/media/:id', requireFolder, route(async (req, res) => {
 // The preview JPEG embedded in a JPEG's EXIF data (reads only the head of the file). 404 when there is none.
 // X-Orientation carries the photo's EXIF orientation, which the embedded preview shares but does not apply.
 app.get('/api/thumb/:id', requireFolder, route(async (req, res) => {
-  const s = session;
+  const s = req.s;
   const entry = s.folder.files.get(req.params.id);
   const plainItem = entry ? null : s.folder.plain.get(req.params.id);
   if (!entry && !plainItem) throw new HttpError(404, 'Không tìm thấy file.');
@@ -1363,37 +1472,48 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`PrivateVault server listening at http://${HOST}:${PORT}${DEV ? ' (dev)' : ''}`);
   if (process.send) process.send({ type: 'ready', port: PORT });
 });
+module.exports = { remoteReady };
 server.on('error', (e) => {
   console.error(e.code === 'EADDRINUSE' ? `Cổng ${PORT} đang được dùng. PrivateVault có thể đang chạy rồi.` : e);
   process.exit(1);
 });
 // Applies the user's saved idle timeout once their encrypted data is open (in the background).
-function loadSettings(s) {
+function loadSettings(dev, s) {
   s.store().then((store) => {
     const m = store.data.settings.idleMinutes;
-    if (session === s && Number.isInteger(m)) s.idleMs = m * 60000;
+    if (dev.session === s && Number.isInteger(m)) s.idleMs = m * 60000;
   }).catch(() => {});
 }
 
-// Locks the session like "Đăng xuất" and keeps the same folder open view-only.
-function autoLock(s, reason) {
-  if (session !== s) return;
+// Locks the device's session like "Đăng xuất" and keeps the same folder open view-only.
+function autoLock(dev, reason) {
+  const s = dev.session;
   const dir = s.folder?.path;
   s.lock();
   const guest = new Session('', null);
   guest.autoLocked = reason;
-  session = guest;
-  if (dir) scanFolder(guest, dir).then((f) => { if (session === guest && !guest.folder) guest.folder = f; }).catch(() => {});
+  dev.session = guest;
+  if (dir) scanFolder(guest, dir).then((f) => { if (dev.session === guest && !guest.folder) guest.folder = f; }).catch(() => {});
 }
-function checkAutoLock() {
-  const s = session;
-  if (!s?.password || jobRunning()) return; // never interrupt a running encrypt/export job
+function checkAutoLock(dev) {
+  const s = dev.session;
+  if (!s?.password || ownJobRunning(s)) return; // never interrupt a running encrypt/export job
   const now = Date.now();
-  if (s.idleMs && now - s.lastActive > s.idleMs) autoLock(s, 'idle');
-  else if (s.lastSeen && now - s.lastSeen > PAGE_TIMEOUT_MS) autoLock(s, 'closed');
+  if (s.idleMs && now - s.lastActive > s.idleMs) autoLock(dev, 'idle');
+  else if (s.lastSeen && now - s.lastSeen > PAGE_TIMEOUT_MS) autoLock(dev, 'closed');
 }
-setInterval(checkAutoLock, WATCHDOG_MS).unref();
+setInterval(() => {
+  const now = Date.now();
+  for (const dev of [...devices.values()]) {
+    checkAutoLock(dev);
+    // A device unused for long is forgotten (its folder scan is freed); coming back simply starts a new one.
+    if (now - dev.lastRequest > DEVICE_TTL_MS && !(dev.session && ownJobRunning(dev.session))) dropDevice(dev);
+  }
+}, WATCHDOG_MS).unref();
 
-const shutdown = () => { session?.lock(); session = null; server.close(() => process.exit(0)); };
+const shutdown = () => {
+  for (const dev of [...devices.values()]) dropDevice(dev);
+  server.close(() => process.exit(0));
+};
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

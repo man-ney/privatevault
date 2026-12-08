@@ -3,6 +3,7 @@
 // Without a logged-in user it shows only a theme toggle (saved in this browser).
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import Icon from './Icon.vue';
+import { isPhone } from '../phone.js';
 
 const props = defineProps({
   username: { type: String, default: '' }, // '' = not logged in
@@ -40,7 +41,10 @@ const initial = () => (props.username || '?').slice(0, 1).toUpperCase();
       <span class="hide-sm">{{ username }}</span>
       <span v-if="jobRunning" class="user-dot" title="Đang có tác vụ chạy"></span>
     </button>
-    <div v-if="open" class="menu-pop user-menu">
+    <!-- On a phone: a bottom sheet over everything -->
+    <Teleport to="body" :disabled="!isPhone">
+    <div v-if="open && isPhone" class="sheet-scrim" @click.stop="open = false"></div>
+    <div v-if="open" :class="['menu-pop', 'user-menu', { sheet: isPhone }]" @click.stop>
       <div class="user-head"><span class="user-avatar big">{{ initial() }}</span><strong>{{ username }}</strong></div>
       <template v-if="tools">
         <hr />
@@ -68,5 +72,6 @@ const initial = () => (props.username || '?').slice(0, 1).toUpperCase();
       <hr />
       <button @click="pick('logout')"><Icon name="unlock" :size="16" /> Đăng xuất</button>
     </div>
+    </Teleport>
   </div>
 </template>

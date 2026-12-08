@@ -36,6 +36,7 @@
   background: var(--bg);
 }
 * { box-sizing: border-box; }
+html { touch-action: pan-x pan-y; } /* no pinch / double-tap zoom of the page (see phone.js) */
 body { margin: 0; min-width: 320px; background: var(--bg); }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
@@ -50,6 +51,7 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .btn.primary { background: var(--accent); color: var(--accent-ink); }
 .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn.small { padding: 6px 11px; font-size: 12.5px; }
+.btn.danger { color: var(--bad); }
 .btn.wide { width: 100%; justify-content: center; padding: 11px; }
 .btn .count { background: #0003; border-radius: 9px; padding: 0 7px; font-size: 12px; }
 .icon-btn { display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: 50%; background: transparent; flex: none; }
@@ -334,9 +336,9 @@ code { font-family: Consolas, monospace; font-size: .92em; color: var(--accent);
 .vp-vol::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
 .vp-vol::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: #fff; }
 
-.vp-auto { display: flex; align-items: center; padding: 0 8px; cursor: pointer; }
+.vp-auto { display: flex; align-items: center; flex: none; padding: 0 8px; cursor: pointer; }
 .vp-auto input { position: absolute; opacity: 0; pointer-events: none; }
-.vp-switch { position: relative; width: 34px; height: 14px; border-radius: 7px; background: #ffffff55; transition: background .2s; }
+.vp-switch { position: relative; flex: none; width: 34px; height: 14px; border-radius: 7px; background: #ffffff55; transition: background .2s; }
 .vp-switch::after { content: ''; position: absolute; top: -3px; left: -2px; width: 20px; height: 20px; border-radius: 50%; background: #ddd; transition: transform .2s, background .2s; box-shadow: 0 1px 3px #0008; }
 .vp-auto input:checked + .vp-switch { background: #d9b66b88; }
 .vp-auto input:checked + .vp-switch::after { transform: translateX(18px); background: var(--accent); }
@@ -592,3 +594,195 @@ button.user-chip.open { background: var(--hover); }
 .vault-suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .vault-suggest .chip { font-size: 13px; padding: 4px 10px; font-family: ui-monospace, Consolas, monospace; }
 .user-menu .vault-name { margin-left: auto; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+
+/* =====================================================================================================
+   Phones (like YouTube's mobile site / app). Desktop and tablets are unchanged.
+   ===================================================================================================== */
+:root { --nav-h: 0px; }
+button, a, label, .card, .chip { -webkit-tap-highlight-color: transparent; }
+.search-back, .search-toggle, .card-avatar, .player-collapse, .mini-play, .vp-center, .bottom-nav { display: none; }
+.vp-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; padding: 4px; pointer-events: none; transition: opacity .25s; }
+.vp-top > * { pointer-events: auto; }
+.vp-hidden .vp-top { opacity: 0; }
+.vp-hidden .vp-top > * { pointer-events: none; }
+
+/* bottom sheets (⋮ menus, account menu) */
+.sheet-scrim { position: fixed; inset: 0; z-index: 70; background: var(--backdrop); animation: fade-in .15s ease-out; }
+.menu-pop.sheet {
+  position: fixed; left: 0; right: 0; bottom: 0; top: auto; z-index: 71; width: auto; min-width: 0; max-height: 75vh;
+  overflow-y: auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--surface);
+  padding: 22px 0 calc(10px + env(safe-area-inset-bottom, 0px)); box-shadow: 0 -8px 30px var(--shadow); animation: sheet-in .2s ease-out;
+}
+.menu-pop.sheet::before { content: ''; position: absolute; top: 8px; left: 50%; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: var(--border-strong); }
+.menu-pop.sheet > button { padding: 13px 20px; gap: 18px; font-size: 15px; }
+.sheet-title { padding: 0 20px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-pop.sheet.user-menu { padding: 26px 16px calc(14px + env(safe-area-inset-bottom, 0px)); gap: 6px; }
+.menu-pop.sheet.user-menu > button { width: calc(100% + 32px); margin: 0 -16px; padding: 12px 16px; }
+.menu-pop.sheet.user-menu hr { margin: 6px -16px; }
+@keyframes watch-in { from { transform: translateY(40%); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes sheet-in { from { transform: translateY(100%); } to { transform: none; } }
+
+/* touch screens: no sticky hover effects */
+@media (hover: none) {
+  .card::before { display: none; }
+  .card:not(.compact):hover .thumb { border-radius: var(--radius); }
+  .vp-center { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; gap: 48px; pointer-events: none; transition: opacity .25s; }
+  .vp-center > * { pointer-events: auto; }
+  .vp-hidden .vp-center { opacity: 0; }
+  .vp-hidden .vp-center > * { pointer-events: none; }
+  .vp-cbtn { width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%; background: #0006; color: #fff; display: grid; place-items: center; }
+  .vp-cbtn svg { width: 28px; height: 28px; fill: currentColor; }
+  .vp-cbtn.big { width: 64px; height: 64px; }
+  .vp-cbtn.big svg { width: 38px; height: 38px; }
+  .vp-cgap { width: 64px; }
+  /* prev / play / next are already the big buttons in the middle: free the bottom row for the rest (autoplay switch) */
+  .vp:not(.vp-mini) .vp-dup { display: none; }
+  .vp:not(.vp-mini) .vp-gradient { height: 100%; background: linear-gradient(#0006, #0004 40%, #000a); } /* dim the picture under the buttons */
+  /* scrubber, like the YouTube app: a big touch area, the knob always shown; while dragging, every other control
+     fades out, the picture dims, the bar and knob grow and the frame preview / time float above the finger */
+  .vp-bar::before { content: ''; position: absolute; left: -12px; right: -12px; top: -14px; bottom: -6px; }
+  .vp-knob { transform: scale(1); }
+  .vp-scrub .vp-center, .vp-scrub .vp-top, .vp-scrub .vp-row { opacity: 0; pointer-events: none; }
+  .vp-scrub .vp-gradient { background: #0008; }
+  .vp-scrub .vp-track { height: 6px; }
+  .vp-scrub .vp-knob { transform: scale(1.5); }
+  .vp-scrub .vp-tip { bottom: 30px; font-size: 14px; }
+  .vp-scrub .vp-tip-pic { bottom: 26px; }
+  .vp-row, .vp-top { transition: opacity .15s; }
+}
+
+@media (max-width: 640px) {
+  .app { --nav-h: calc(50px + env(safe-area-inset-bottom, 0px)); }
+  input.field, select.field, .searchbar input { font-size: 16px; } /* smaller text makes iOS zoom in on focus */
+
+  /* top bar: logo left, icons right; the search field opens over the whole bar */
+  .brand strong { display: inline; }
+  .menu-btn { display: none; }
+  .top-left { padding-left: 6px; }
+  .searchbar { display: none; }
+  .search-toggle { display: grid; position: relative; }
+  .search-toggle.on::after { content: ''; position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  .topbar.search-open { gap: 4px; padding: 0 8px 0 4px; }
+  .topbar.search-open .top-left, .topbar.search-open .top-right { display: none; }
+  .topbar.search-open .search-back { display: grid; }
+  .topbar.search-open .searchbar { display: flex; flex: 1; }
+  .topbar.search-open .searchbar input { height: 38px; border-radius: 19px; border-right: 1px solid var(--border-strong); background: var(--surface-2); border-color: transparent; padding-right: 40px; }
+  .topbar.search-open .search-btn { display: none; }
+  .searchbar input::-webkit-search-cancel-button { display: none; }
+
+  /* hide the bar while scrolling down; the chips / selection bar move up with it */
+  .topbar { transition: transform .2s ease; }
+  .chips, .selbar { transition: top .2s ease; }
+  .top-hidden .topbar { transform: translateY(-100%); }
+  .top-hidden .chips, .top-hidden .selbar { top: 0; }
+  .chips { gap: 8px; padding: 8px 12px 12px; }
+  .chip, .sort { font-size: 13.5px; }
+
+  /* bottom navigation */
+  .bottom-nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 42; display: flex; height: var(--nav-h);
+    padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--line);
+  }
+  .bottom-nav button { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 0; background: transparent; padding: 0; font-size: 10.5px; color: var(--text); }
+  .bottom-nav button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bottom-nav button.on { font-weight: 700; }
+  .bottom-nav button.on svg { stroke-width: 2.4; }
+  .content { padding-bottom: calc(var(--nav-h) + 24px); }
+
+  /* feed cards: full-bleed thumbnail, folder avatar, one meta line */
+  .grid { gap: 20px; }
+  .grid .card .thumb, .grid .card:hover .thumb, .watch-side .card:not(.compact) .thumb { border-radius: 0; }
+  .card:not(.compact) .card-body { gap: 12px; padding: 10px 2px 0 12px; }
+  .card:not(.compact) .card-avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--surface-2); color: #fff; font-size: 15px; font-weight: 600; }
+  .card:not(.compact) .card-avatar:not([style]) { color: var(--accent); }
+  .card:not(.compact) .card-title { font-size: 14.5px; font-weight: 500; line-height: 1.35; }
+  .card:not(.compact) .card-metas { margin-top: 3px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card:not(.compact) .card-metas .card-meta { display: inline; font-size: inherit; margin: 0; }
+  .card:not(.compact) .card-metas .card-meta + .card-meta::before { content: ' • '; }
+  .card:not(.compact) .card-actions { margin: -8px 0 0 -6px; }
+  .duration { font-size: 11.5px; }
+
+  /* selection bar */
+  .selbar { gap: 6px; padding: 8px; }
+  .selbar-text small { display: none; }
+  .selbar .btn { padding: 7px 11px; font-size: 13px; }
+
+  /* watch page: a layer over the home page (which stays as it was underneath, like the YouTube app, so dragging
+     the player down shows it); the player stays at the top while the rest scrolls under it */
+  html.watch-open, html.watch-open body { overflow: hidden; overscroll-behavior: none; }
+  .watch:not(.mini) {
+    display: block; padding-top: 0; position: fixed; inset: 0; z-index: 44; overflow-y: auto; overscroll-behavior: contain;
+    padding-bottom: env(safe-area-inset-bottom, 0px); animation: watch-in .22s ease-out;
+  }
+  .watch:not(.mini)::before { content: ''; position: fixed; inset: 0; z-index: -1; background: var(--bg); pointer-events: none; }
+  .watch.dragging::before { opacity: calc(1 - var(--drag-p, 0)); }
+  .watch.drag-anim::before, .watch.drag-anim .watch-main > :not(.player), .watch.drag-anim .watch-side { transition: opacity .22s ease-out; }
+  .watch:not(.mini) .watch-main { display: contents; }
+  .watch:not(.mini) .player { position: sticky; top: 0; z-index: 25; }
+  .player-collapse { display: grid; }
+  .player .img-btn.player-collapse { position: absolute; top: 4px; left: 4px; z-index: 3; color: #fff; background: transparent; }
+  /* like YouTube's: a plain thin chevron, no fill or background, with a soft shadow to stay visible on bright video */
+  .player-collapse svg { width: 30px !important; height: 30px !important; fill: none !important; stroke-width: 2; filter: drop-shadow(0 0 2px #0009); }
+  .vp-unmute { top: auto; bottom: 64px; left: 10px; }
+  .watch-title { font-size: 17px; font-weight: 600; margin: 12px 0 6px; }
+  .watch-bar { flex-direction: column; align-items: stretch; gap: 12px; }
+  .watch-actions { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -12px; padding: 0 12px; }
+  .watch-actions::-webkit-scrollbar { display: none; }
+  .watch-actions > * { flex: none; }
+  .watch-desc { margin-top: 12px; font-size: 13px; }
+  .watch-side { padding: 0; margin-top: 18px; }
+  .side-head, .side-sub { padding: 0 12px; }
+  .side-sub { margin-top: 0; }
+  .watch-side .card:not(.compact) { margin-bottom: 20px; }
+
+  /* mini player: a floating window above the bottom navigation, big enough to keep watching (like the YouTube app).
+     Its size and place are also used by the drag-down animation in WatchPage.vue (miniBox): keep them in sync. */
+  .app { --mini-pw: min(60vw, 320px); --mini-row: 48px; }
+  .watch.mini .watch-main {
+    left: auto; right: 8px; bottom: calc(var(--nav-h) + 8px); width: var(--mini-pw); max-width: none; border-radius: 12px;
+    background: var(--surface-2); box-shadow: 0 8px 30px var(--shadow); animation: fade-in .15s ease-out;
+  }
+  .watch.mini .player { width: 100%; aspect-ratio: 16 / 9; height: auto; }
+  .watch.mini .mini-info { height: var(--mini-row); padding: 0 2px 0 10px; }
+  .watch.mini .mini-text strong { font-size: 13px; }
+  .watch.mini .mini-text small { display: none; }
+  .mini-play { display: grid; }
+  .mini-expand { display: none; }
+  .content.has-mini { padding-bottom: calc(var(--nav-h) + var(--mini-pw) * 9 / 16 + var(--mini-row) + 32px); }
+  .job-toast { left: 12px; right: 12px; width: auto; bottom: calc(var(--nav-h) + 12px); }
+  .job-toast.above-mini { bottom: calc(var(--nav-h) + var(--mini-pw) * 9 / 16 + var(--mini-row) + 16px); }
+
+  /* dialogs slide up from the bottom */
+  /* keep the sheet inside the visible area so the on-screen keyboard never covers its buttons (vars set in phone.js) */
+  .modal-backdrop { place-items: end stretch; padding: 0; top: var(--vv-top, 0px); bottom: auto; height: var(--vv-h, 100%); }
+  .modal, .modal.small { width: 100%; max-height: calc(var(--vv-h, 100vh) * .92); overflow-y: auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; padding: 20px 16px calc(16px + env(safe-area-inset-bottom, 0px)); animation: sheet-in .22s ease-out; }
+}
+
+/* phone mini player bar: picture only, plus a thin progress line */
+.vp-bare .vp-gradient, .vp-bare .vp-controls, .vp-bare .vp-unmute, .vp-bare .vp-flash, .vp-bare .vp-menu, .vp-bare .vp-audio span { display: none; }
+.vp-bare .vp-audio { padding: 0; }
+.vp-bare .vp-audio svg { width: 26px; height: 26px; }
+.vp-bare .vp-spinner { width: 24px; height: 24px; margin: -12px 0 0 -12px; border-width: 3px; }
+.vp-bare .vp-error { font-size: 0; }
+.vp-line { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #ffffff33; pointer-events: none; }
+.vp-line span { display: block; height: 100%; background: var(--accent); }
+
+/* phone: dragging the player down (to the mini player) fades the rest of the watch page */
+.watch.dragging .watch-main > :not(.player), .watch.dragging .watch-side { opacity: calc(1 - var(--drag-p, 0) * 1.6); }
+.watch.dragging .player { box-shadow: 0 10px 40px var(--shadow); }
+
+/* skeleton cards, shown for a frame while a new view is built */
+.card.skel { pointer-events: none; }
+.card.skel::before { display: none; }
+.skel-line { height: 14px; margin: 3px 0 9px; border-radius: 4px; background: linear-gradient(100deg, var(--surface) 30%, var(--shimmer) 50%, var(--surface) 70%); background-size: 300% 100%; animation: shimmer 1.4s infinite linear; }
+.skel-line.short { width: 60%; height: 12px; }
+.card.skel .card-avatar { background: var(--surface); }
+.grid-end { height: 1px; }
+
+/* image viewer "page fullscreen": where the browser refuses real fullscreen for anything but <video> (iPhone) */
+.player.page-fs { position: fixed !important; inset: 0; z-index: 200; width: 100vw; height: 100vh; height: 100dvh; max-height: none; aspect-ratio: auto; border-radius: 0; transform: none !important; }
+.player.page-fs .vp-controls { padding: 0 calc(12px + env(safe-area-inset-right, 0px)) calc(4px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px)); }
+.player.page-fs .vp-top { padding: calc(4px + env(safe-area-inset-top, 0px)) calc(4px + env(safe-area-inset-right, 0px)) 4px calc(4px + env(safe-area-inset-left, 0px)); }
+.player.page-fs .img-bar { padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
+html.page-fs, html.page-fs body { overflow: hidden; overscroll-behavior: none; }
+.img-pos { white-space: nowrap; }

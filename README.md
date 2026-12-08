@@ -67,16 +67,37 @@ The build script creates `release/PrivateVault.exe` using `@yao-pkg/pkg` and bun
 
 For an initial release, test the EXE on a clean Windows machine. Antivirus products may flag unsigned self-contained executables; code signing is recommended before distribution.
 
+## Xem từ xa (Tailscale)
+
+Xem thư viện từ điện thoại/laptop của chính bạn qua HTTPS mà không mở cổng nào ra Internet. Server vẫn chỉ nghe trên `127.0.0.1`; [Tailscale Serve](https://tailscale.com/kb/1312/serve) nhận kết nối HTTPS từ các thiết bị trong tailnet của bạn rồi chuyển về server.
+
+1. Cài Tailscale trên PC và trên điện thoại, đăng nhập **cùng một tài khoản**. Trong trang quản trị Tailscale, bật **MagicDNS** và **HTTPS Certificates** (DNS → HTTPS Certificates).
+2. Trên PC chạy `START-REMOTE.bat` (hoặc `PrivateVault.exe --remote`, hoặc `npm run start:remote`). Launcher tự chạy `tailscale serve --bg 43127` và in ra địa chỉ dạng `https://<tên-máy>.<tailnet>.ts.net`.
+3. Mở địa chỉ đó trên điện thoại và đăng nhập như bình thường.
+
+Tắt truy cập từ xa: `tailscale serve reset`.
+
+Tuỳ chọn (biến môi trường):
+- `PVAULT_REMOTE_HOSTS=a.tail1234.ts.net,...`: khai báo host thủ công (không cần `--remote` tự dò).
+- `PVAULT_REMOTE_USERS=ban@example.com`: chỉ nhận request từ xa của các tài khoản tailnet này (dựa vào header `Tailscale-User-Login`). Hữu ích nếu bạn share máy cho người khác trong tailnet.
+
+Lưu ý:
+- Mỗi thiết bị (mỗi trình duyệt) có **phiên đăng nhập riêng**: đăng nhập trên PC không mở khoá điện thoại và ngược lại; đăng xuất, tự khoá và thư mục đang mở cũng chỉ áp dụng cho thiết bị đó. Lượt thích, lịch sử xem, playlist và thiết lập của cùng một người dùng vẫn chung giữa các thiết bị.
+- Mỗi lúc chỉ chạy một tác vụ mã hoá/xuất hàng loạt trên cả máy; trong lúc đó, mọi thiết bị đều không đổi tên/di chuyển được file và thư mục. File mà thiết bị khác vừa thêm, đổi tên hay di chuyển chỉ hiện ra sau khi **quét lại** thư mục.
+- Ô chọn thư mục nhận đường dẫn trên **PC** (vd. `E:\...`), kể cả khi thao tác từ điện thoại.
+- Safari/iPhone không phát `.mkv`; một số `.mov`/HEVC chỉ phát trên một số thiết bị.
+- Tốc độ phụ thuộc upload của mạng nhà. Tailscale thường nối P2P trực tiếp; nếu phải đi qua relay (DERP) sẽ chậm hơn.
+
 ## Important limitations of this MVP
 
 This is a development prototype, not yet an audited security product.
 
 - The MVP has no recovery key, password reset, or multi-user support. Losing the password means losing access.
-- Auto logout: the server logs out after the idle time chosen in the account menu (default 15 minutes; 5 min to 2 h, or never). It also logs out about 3 minutes after the last open PrivateVault page stops sending its 30-second heartbeat, i.e. all tabs were closed. Real requests, user input and a playing video count as activity, and a running encrypt/export job is never interrupted. After an automatic logout the same folder stays open view-only.
+- Auto logout: the server logs out after the idle time chosen in the account menu (default 15 minutes; 5 min to 2 h, or never). It also logs out about 3 minutes after the last open PrivateVault page stops sending its 30-second heartbeat, i.e. all tabs were closed. Each device (browser) has its own session, so these rules apply per device; a device unused for 12 hours is forgotten. Real requests, user input and a playing video count as activity, and a running encrypt/export job is never interrupted. After an automatic logout the same folder stays open view-only.
 - While logged in, the server keeps the password in memory (so it can open files encrypted with different salts); locking wipes that buffer, but JavaScript string copies may linger until garbage collection.
 - File names and contents are hidden, but the number of files and their approximate sizes are visible to anyone who can see the folder.
 - The browser can retain decoded pixels, media buffers, or OS-level display artifacts while unlocked. Locking cannot guarantee forensic erasure of all RAM or GPU caches.
-- The server binds only to IPv4 loopback. API requests require a per-process random token and an allowed Origin/Host. Keep the app updated and do not expose the port through a proxy or firewall rule.
+- The server binds only to IPv4 loopback. API requests require an allowed Origin/Host plus a random per-device token, which is only accepted together with that device's HttpOnly, SameSite=Strict cookie. Keep the app updated and do not expose the port through a proxy or firewall rule other than Tailscale Serve to your own tailnet (see "Xem từ xa").
 - The launcher currently uses the fixed port `43127`; if that port is already occupied, startup fails. A later iteration should choose an available loopback port and pass it to the UI securely.
 - The EXE build has not been executed on Windows in this environment. Build it on Windows and test before trusting important data.
 - Always keep a separate backup of the original photos/videos until the format and recovery workflow have been thoroughly tested.

@@ -33,6 +33,27 @@ function limiter(n) {
 }
 const hwQueue = limiter(2);
 
+// ---------- the browser's own decoder ----------
+// Safari (iPhone, iPad, Mac) shows HEIC itself: there createImageBitmap() decodes it in a moment, with no 100 MB
+// WebAssembly decode that a phone may not have the memory for. Other browsers reject it at once; after a first
+// rejection (and no success) it is not tried again.
+let nativeOk = null; // null = unknown, true = works, false = not supported
+async function nativeDecode(blob, maxSide) {
+  let bmp;
+  try {
+    bmp = await createImageBitmap(blob);
+  } catch (e) {
+    if (nativeOk === null) nativeOk = false;
+    throw e;
+  }
+  nativeOk = true;
+  const scale = maxSide ? Math.min(1, maxSide / Math.max(bmp.width, bmp.height)) : 1;
+  if (scale === 1) return bmp;
+  try {
+    return await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * scale), resizeHeight: Math.round(bmp.height * scale), resizeQuality: 'medium' });
+  } finally { bmp.close(); }
+}
+
 // ---------- libheif worker pool ----------
 // A small pool of workers, each with its own libheif instance (~1.4 MB WASM, compiled once per worker, created on
 // first use). Decoding a 12 MP photo needs ~100 MB of worker memory at peak, so the pool stays small.
@@ -100,6 +121,13 @@ function libheifDecode(buffer, prio, maxSide) {
 // priority may be a function (see limiter). Throws if the file cannot be decoded.
 export async function decodeHeic(blob, priority = PRIORITY.view, maxSide = 0, which = 'primary') {
   const prio = typeof priority === 'function' ? priority : () => priority;
+  if (nativeOk !== false) {
+    // The embedded thumbnail is only worth it when the full image is slow to decode: not with a native decoder.
+    if (which === 'thumb' && nativeOk) throw new Error('Native decoding: no separate thumbnail');
+    if (which !== 'thumb') {
+      try { return await nativeDecode(blob, maxSide); } catch { /* not supported here, or a damaged file: below */ }
+    }
+  }
   const buffer = await blob.arrayBuffer();
   let info = null;
   try { info = parseHeif(buffer); } catch { /* not readable here: libheif decides */ }

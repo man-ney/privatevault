@@ -14,8 +14,13 @@ const props = defineProps({
   // Mini player (bottom corner of the home page, like YouTube): only prev/play/next and the progress bar,
   // and no keyboard shortcuts (the page underneath keeps its keys, e.g. Space scrolls).
   mini: Boolean,
+  // Phone mini player bar: just the picture and a thin progress line; a tap opens the watch page again.
+  bare: Boolean,
+  // The parent covers the screen with the player itself ("page fullscreen"): used where the browser cannot make
+  // an element fullscreen (iPhone Safari only lets the bare <video> go fullscreen, which loses these controls).
+  pageFs: Boolean,
 });
-const emit = defineEmits(['next', 'prev', 'update:autoNext', 'toggle-theater', 'playing']);
+const emit = defineEmits(['next', 'prev', 'update:autoNext', 'toggle-theater', 'playing', 'expand', 'page-fs']);
 
 // Per-viewer preferences; storage may be unavailable, so every access is guarded.
 const store = {
@@ -55,7 +60,8 @@ const muted = ref(!!store.get('pv-muted', false));
 const rate = ref(SPEEDS.includes(store.get('pv-rate', 1)) ? store.get('pv-rate', 1) : 1);
 // "Lặp lại" is remembered, and excludes auto-next: turning one on turns the other off.
 const loop = ref(!!store.get('pv-loop', false) && !props.autoNext);
-const fullscreen = ref(false);
+const realFs = ref(false);
+const fullscreen = computed(() => realFs.value || props.pageFs);
 const controlsVisible = ref(true);
 const settings = ref(null); // null | 'main' | 'speed'
 const settingsEl = ref(null);
@@ -63,6 +69,7 @@ watch(() => props.mini, (m) => {
   if (!m) return;
   settings.value = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (props.pageFs) emit('page-fs', false);
 });
 // Scrolled down, the top of the player (and of this menu) can be under the sticky top bar: bring it into view.
 watch(settings, (v) => { if (v) nextTick(() => revealMenu(settingsEl.value)); });
@@ -217,10 +224,19 @@ function changeRate(dir) {
   showFlash(null, `${rateLabel(next)}x`);
 }
 async function toggleFullscreen() {
+  const v = video.value;
+  if (props.pageFs) { emit('page-fs', false); return; }
   try {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else await wrap.value.requestFullscreen();
-  } catch { /* not allowed */ }
+    if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+    if (!wrap.value.requestFullscreen) throw new Error('unsupported');
+    await wrap.value.requestFullscreen({ navigationUI: 'hide' });
+    // Phones: a landscape video turns the screen sideways, like YouTube (only allowed in fullscreen).
+    if (v && v.videoWidth > v.videoHeight) screen.orientation?.lock?.('landscape')?.catch(() => {});
+  } catch {
+    // iPhone (or fullscreen refused): cover the page instead of the native <video> fullscreen, so the
+    // prev/next buttons, settings and the rest of these controls stay available.
+    emit('page-fs', true);
+  }
 }
 async function togglePip() {
   try {
@@ -228,7 +244,10 @@ async function togglePip() {
     else await video.value.requestPictureInPicture();
   } catch { /* not supported for this video */ }
 }
-const onFullscreenChange = () => { fullscreen.value = document.fullscreenElement === wrap.value; };
+const onFullscreenChange = () => {
+  realFs.value = document.fullscreenElement === wrap.value;
+  if (!document.fullscreenElement) { try { screen.orientation?.unlock?.(); } catch { /* unsupported */ } }
+};
 
 
 // ---------- controls visibility ----------
@@ -238,10 +257,31 @@ function poke() {
   hideTimer = setTimeout(() => { controlsVisible.value = false; }, 2600);
 }
 const onLeave = () => { clearTimeout(hideTimer); if (playing.value && !settings.value) controlsVisible.value = false; };
-function onSurfaceClick() {
-  if (settings.value) { settings.value = null; return; }
-  togglePlay();
+// Touch, like YouTube's app: a tap shows/hides the controls (play/pause is the big button in the middle),
+// double-tapping the left or right third seeks 10 s back/forward (keep tapping to seek further).
+let lastPointer = 'mouse', wasVisible = false, lastTap = { t: 0, side: 0 };
+function onSurfaceDown(e) {
+  lastPointer = e.pointerType;
+  wasVisible = showUI.value && controlsVisible.value; // read before touchstart pokes the controls
 }
+function onSurfaceClick(e) {
+  if (props.bare) { emit('expand'); return; }
+  if (settings.value) { settings.value = null; return; }
+  if (lastPointer !== 'touch' || props.mini) { togglePlay(); return; }
+  const r = wrap.value.getBoundingClientRect();
+  const x = e.clientX - r.left;
+  const side = x < r.width / 3 ? -1 : x > (r.width * 2) / 3 ? 1 : 0;
+  const now = Date.now();
+  if (side && side === lastTap.side && now - lastTap.t < 350) {
+    seekBy(10 * side);
+    lastTap.t = now;
+    return;
+  }
+  lastTap = { t: now, side };
+  if (wasVisible && playing.value) { clearTimeout(hideTimer); controlsVisible.value = false; } else poke();
+}
+const onSurfaceDblclick = () => { if (!props.mini && lastPointer !== 'touch') toggleFullscreen(); };
+defineExpose({ togglePlay });
 // Keep keyboard shortcuts working after clicking a control: don't leave focus on the button.
 const releaseFocus = (e) => { const b = e.target.closest('button'); if (b && e.detail > 0) b.blur(); };
 
@@ -447,7 +487,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="wrap" :class="['vp', { 'vp-hidden': !showUI, 'vp-fs': fullscreen, 'vp-mini': mini }]" @mousemove="poke" @mouseleave="onLeave" @touchstart.passive="poke">
+  <div ref="wrap" :class="['vp', { 'vp-hidden': !showUI, 'vp-fs': fullscreen, 'vp-scrub': dragging !== null, 'vp-mini': mini, 'vp-bare': bare }]" @mousemove="poke" @mouseleave="onLeave" @touchstart.passive="poke">
     <video
       ref="video"
       :src="src"
@@ -476,7 +516,18 @@ onBeforeUnmount(() => {
       </svg>
       <span>{{ title }}</span>
     </div>
-    <div class="vp-surface" @click="onSurfaceClick" @dblclick="!mini && toggleFullscreen()"></div>
+    <div class="vp-surface" @pointerdown="onSurfaceDown" @click="onSurfaceClick" @dblclick="onSurfaceDblclick"></div>
+    <!-- Touch screens: big prev / play / next in the middle (shown with the other controls) -->
+    <div v-if="!mini" class="vp-center">
+      <button v-if="hasPrev" class="vp-cbtn" title="Video trước" @click.stop="emit('prev')"><svg viewBox="0 0 24 24"><path :d="ICONS.prev" /></svg></button>
+      <button v-if="!(loading && !errorMsg && !ended)" class="vp-cbtn big" :title="playing ? 'Tạm dừng' : 'Phát'" @click.stop="togglePlay(); poke()">
+        <svg viewBox="0 0 24 24"><path :d="ICONS[ended ? 'replay' : playing ? 'pause' : 'play']" /></svg>
+      </button>
+      <span v-else class="vp-cgap"></span>
+      <button v-if="hasNext" class="vp-cbtn" title="Video tiếp theo" @click.stop="emit('next')"><svg viewBox="0 0 24 24"><path :d="ICONS.next" /></svg></button>
+    </div>
+    <div v-if="!mini" class="vp-top"><slot name="top" /></div>
+    <div v-if="bare" class="vp-line"><span :style="{ width: pct(shown) + '%' }"></span></div>
     <div v-if="loading && !errorMsg && !ended" class="vp-spinner"></div>
     <button v-if="autoMuted" class="vp-unmute" @click.stop="unmuteAuto">
       <svg viewBox="0 0 24 24"><path :d="ICONS.mute" /></svg> Bấm để bật tiếng
@@ -516,11 +567,11 @@ onBeforeUnmount(() => {
 
       <div class="vp-row">
         <div class="vp-group">
-          <button v-if="hasPrev" class="vp-btn" title="Video trước (Shift+P)" @click="emit('prev')"><svg viewBox="0 0 24 24"><path :d="ICONS.prev" /></svg></button>
-          <button class="vp-btn" :title="ended ? 'Xem lại' : playing ? 'Tạm dừng (k)' : 'Phát (k)'" @click="togglePlay">
+          <button v-if="hasPrev" class="vp-btn vp-dup" title="Video trước (Shift+P)" @click="emit('prev')"><svg viewBox="0 0 24 24"><path :d="ICONS.prev" /></svg></button>
+          <button class="vp-btn vp-dup" :title="ended ? 'Xem lại' : playing ? 'Tạm dừng (k)' : 'Phát (k)'" @click="togglePlay">
             <svg viewBox="0 0 24 24"><path :d="ICONS[ended ? 'replay' : playing ? 'pause' : 'play']" /></svg>
           </button>
-          <button v-if="hasNext" class="vp-btn" title="Video tiếp theo (Shift+N)" @click="emit('next')"><svg viewBox="0 0 24 24"><path :d="ICONS.next" /></svg></button>
+          <button v-if="hasNext" class="vp-btn vp-dup" title="Video tiếp theo (Shift+N)" @click="emit('next')"><svg viewBox="0 0 24 24"><path :d="ICONS.next" /></svg></button>
           <div v-if="!mini" class="vp-volume">
             <button class="vp-btn" :title="muted || volume === 0 ? 'Bật tiếng (m)' : 'Tắt tiếng (m)'" @click="toggleMute"><svg viewBox="0 0 24 24"><path :d="ICONS[volumeIcon]" /></svg></button>
             <input v-model.number="volumeModel" class="vp-vol" type="range" min="0" max="1" step="0.01" aria-label="Âm lượng" :style="{ '--v': volumeModel * 100 + '%' }" />

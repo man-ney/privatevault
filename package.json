@@ -7,6 +7,7 @@
     "dev": "concurrently \"vite --host 127.0.0.1\" \"node server/index.cjs --dev\"",
     "build": "vite build",
     "start": "node server/index.cjs",
+    "start:remote": "node launcher.cjs --remote",
     "build:win": "npm run build && pkg launcher.cjs --targets node22-win-x64 --output release/PrivateVault.exe --assets \"dist/**/*\""
   },
   "dependencies": {

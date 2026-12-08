@@ -15,6 +15,9 @@ const AAD = Buffer.from('PVU-DATA-v1');
 const KDF = Object.freeze({ N: 1 << 17, r: 8, p: 1 });
 const LIMITS = Object.freeze({ key: 600, name: 100, playlists: 300, items: 10000, views: 100000, likes: 100000 });
 
+// Open user data by file, shared by every session of that user: file → { ready: Promise<UserData>, refs }.
+const shared = new Map();
+
 const empty = () => ({ v: 1, likes: {}, views: {}, playlists: [], settings: {} });
 
 function hmac(key, label) {
@@ -63,10 +66,35 @@ class UserData {
     this.closed = false;
   }
 
+  // Opens this user's data, or shares the copy another session already has open (the same user logged in on
+  // this PC and on a phone): both then read and write one copy, so neither overwrites the other's changes.
+  // Returns a handle; each one must be closed once, and the data is closed with the last handle.
   static async open(dir, secret, username) {
-    const store = new UserData(dir, await deriveKey(secret, username));
-    await store.load();
-    return store;
+    const key = await deriveKey(secret, username);
+    const file = path.join(dir, hmac(key, 'PVU-FILE-v1').toString('hex').slice(0, 32) + '.pvu');
+    let entry = shared.get(file);
+    if (entry) {
+      key.fill(0);
+    } else {
+      const store = new UserData(dir, key);
+      entry = { refs: 0, ready: store.load().then(() => store) };
+      shared.set(file, entry);
+      entry.ready.catch(() => { if (shared.get(file) === entry) shared.delete(file); });
+    }
+    const store = await entry.ready;
+    entry.refs++;
+    let open = true;
+    return {
+      get data() { return store.data; },
+      update: (fn) => (open ? store.update(fn) : Promise.reject(new Error('closed'))),
+      close() {
+        if (!open) return;
+        open = false;
+        if (--entry.refs > 0) return;
+        if (shared.get(file) === entry) shared.delete(file);
+        store.close();
+      },
+    };
   }
 
   async load() {

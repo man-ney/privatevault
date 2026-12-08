@@ -15,6 +15,8 @@ const paths = {
   // Three filled dots (see FILLED): drawn as strokes they were only as thick as the line.
   more: 'M12 3.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5zM12 10.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5zM12 17.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 1 0 0-2.5z',
   back: 'M15 18l-6-6 6-6',
+  'chevron-down': 'M6 9l6 6 6-6',
+  'arrow-left': 'M19 12H5M11 18l-6-6 6-6',
   next: 'M9 18l6-6-6-6',
   close: 'M6 6l12 12M18 6 6 18',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',

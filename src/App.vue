@@ -8,6 +8,7 @@ import AccountMenu from './components/AccountMenu.vue';
 import { currentTheme, applyTheme } from './theme.js';
 import { clearThumbs } from './thumbs.js';
 import { formatSize, kindOf } from './format.js';
+import { isPhone } from './phone.js';
 
 const token = ref('');
 const stage = ref('loading'); // loading | folder | library (logging in is an optional dialog)
@@ -64,6 +65,34 @@ const closeDrawer = () => { drawerOpen.value = false; };
 const onDrawerKey = (e) => { if (e.key === 'Escape' && drawerOpen.value) { drawerOpen.value = false; e.preventDefault(); } };
 watch(sideMode, (m) => { if (m !== 'overlay') drawerOpen.value = false; });
 watch(() => watchingId.value, closeDrawer); // opening/closing a video closes the drawer
+
+// ---------- phone top bar (like YouTube's mobile site) ----------
+// The search field only opens on demand (it then fills the bar), and the bar slides away while scrolling down
+// the home page and comes back on the slightest scroll up.
+const searchOpen = ref(false);
+const openSearch = () => { searchOpen.value = true; nextTick(() => searchInput.value?.focus()); };
+const closeSearch = () => { search.value = ''; searchOpen.value = false; };
+watch(isPhone, (p) => { if (!p) searchOpen.value = false; });
+const submitSearch = (e) => {
+  if (watchingId.value) closeWatch();
+  if (isPhone.value) e?.target?.blur?.(); // hide the on-screen keyboard to show the results
+};
+const topHidden = ref(false);
+let lastScrollY = 0;
+const onScroll = () => {
+  const y = window.scrollY, dy = y - lastScrollY;
+  lastScrollY = y;
+  if (!isPhone.value || watchingId.value || searchOpen.value || y < 60) topHidden.value = false;
+  else if (dy > 4) topHidden.value = true;
+  else if (dy < -4) topHidden.value = false;
+};
+watch([watchingId, searchOpen], () => { topHidden.value = false; });
+// Bottom navigation: tapping the tab that is already open scrolls back to the top.
+const bottomNav = (fn) => {
+  const before = window.scrollY;
+  selectNav(fn);
+  if (before) window.scrollTo({ top: 0, behavior: 'smooth' });
+};
 
 // Dialogs
 const picker = ref(null);
@@ -127,12 +156,13 @@ const collectionOrder = computed(() => {
   if (collection.value === 'liked') return (a, b) => me.value.likes[b.key] - me.value.likes[a.key];
   return null;
 });
-const chipCount = (fn) => files.value.filter(fn).length;
+// Chip counts follow the current view (folder, type/status filters, search), i.e. what clicking the chip would show.
+const chipCount = (fn) => scopedFiles.value.filter(fn).length;
 const chipCounts = computed(() => ({
   liked: chipCount(collections.liked), recent: chipCount(collections.recent), popular: chipCount(collections.popular),
   unwatched: chipCount(collections.unwatched),
 }));
-const playlistCount = (p) => { const keys = new Set(p.items); return files.value.filter((f) => keys.has(f.key)).length; };
+const playlistCount = (p) => { const keys = new Set(p.items); return scopedFiles.value.filter((f) => keys.has(f.key)).length; };
 const setCollection = (value) => {
   collection.value = collection.value === value && value !== 'all' ? 'all' : value;
   navigate('push');
@@ -222,14 +252,17 @@ function shuffleKey(id) {
 }
 const reshuffle = () => { shuffleSeed.value = Math.random() * 2 ** 32 >>> 0; };
 watch(sort, (s) => { if (s === 'random') reshuffle(); });
-const visibleFiles = computed(() => {
+// Files of the current view before the chip (collection / playlist) is applied.
+const scopedFiles = computed(() => {
   const q = search.value.trim().toLowerCase();
-  const list = files.value
-    .filter((f) => (kindFilter.value === 'all' || kindOf(f) === kindFilter.value)
-      && (statusFilter.value === 'all' || (statusFilter.value === 'encrypted') === f.encrypted)
-      && inAlbum(f.album, album.value)
-      && inCollection(f)
-      && (!q || f.name.toLowerCase().includes(q) || f.album.toLowerCase().includes(q)))
+  return files.value.filter((f) => (kindFilter.value === 'all' || kindOf(f) === kindFilter.value)
+    && (statusFilter.value === 'all' || (statusFilter.value === 'encrypted') === f.encrypted)
+    && inAlbum(f.album, album.value)
+    && (!q || f.name.toLowerCase().includes(q) || f.album.toLowerCase().includes(q)));
+});
+const visibleFiles = computed(() => {
+  const list = scopedFiles.value
+    .filter(inCollection)
     .sort(collectionOrder.value || sorters[sort.value]);
   if (!grouping.value) return list;
   // Groups are ordered first; inside a group the chosen sort applies. visibleFiles keeps that display
@@ -273,20 +306,65 @@ function timeGroup(iso, now) {
 }
 // The grid as rows: a full-width header before each group, then its cards. Cards keep their id keys, so
 // toggling grouping only moves them instead of re-creating them (and re-loading their thumbnails).
+// Only the first `renderLimit` files are rendered; more are added as the end of the grid nears the screen
+// (mounting thousands of cards at once froze the page for seconds on a phone). Group counts are still exact.
 const gridRows = computed(() => {
-  if (!grouping.value) return visibleFiles.value.map((file) => ({ key: file.id, file }));
-  const rows = [], now = new Date();
+  const all = visibleFiles.value, list = all.slice(0, renderLimit.value);
+  if (!grouping.value) return list.map((file) => ({ key: file.id, file }));
+  const rows = [], now = new Date(), counts = new Map();
+  for (const file of all) { const id = groupOf(file, now).id; counts.set(id, (counts.get(id) || 0) + 1); }
   let current = null;
-  for (const file of visibleFiles.value) {
+  for (const file of list) {
     const g = groupOf(file, now);
     if (!current || current.id !== g.id) {
-      current = { key: `group:${g.id}`, header: g.label, id: g.id, count: 0 };
+      current = { key: `group:${g.id}`, header: g.label, id: g.id, count: counts.get(g.id) };
       rows.push(current);
     }
-    current.count++;
     rows.push({ key: file.id, file });
   }
   return rows;
+});
+const hasMore = computed(() => renderLimit.value < visibleFiles.value.length);
+
+// ---------- instant view switches ----------
+// A new view (filter, chip, folder, sort…) first paints a light skeleton right away, then the real first page
+// of cards on the next frame, so the click shows at once even when building the cards takes a while.
+const PAGE = 24;
+const renderLimit = ref(PAGE);
+const switching = ref(false);
+const skeletonCount = computed(() => Math.min(isPhone.value ? 4 : 12, Math.max(1, visibleFiles.value.length)));
+const viewKey = computed(() => [folder.value?.path, kindFilter.value, statusFilter.value, album.value, collection.value, sort.value, groupBy.value, shuffleSeed.value].join('|'));
+let restoreLimit = 0, switchFrame = 0, pendingScroll = null;
+watch(viewKey, () => {
+  renderLimit.value = restoreLimit || PAGE;
+  restoreLimit = 0;
+  switching.value = true;
+  cancelAnimationFrame(switchFrame);
+  // 1st frame callback runs before the skeleton is painted, the 2nd one after it.
+  switchFrame = requestAnimationFrame(() => { switchFrame = requestAnimationFrame(() => { switching.value = false; }); });
+});
+// Typing a search does not flash the skeleton; it only starts again from the first page.
+watch(search, () => { renderLimit.value = PAGE; });
+// Back/Forward to a scrolled page: scroll once the real cards are there.
+watch(switching, (v) => {
+  if (v || pendingScroll === null) return;
+  const y = pendingScroll;
+  pendingScroll = null;
+  nextTick(() => window.scrollTo({ top: y }));
+});
+const gridEnd = ref(null); // sentinel after the grid: adds a page when it comes near the screen
+let gridObserver = null;
+watch(gridEnd, (el) => {
+  gridObserver?.disconnect();
+  if (!el) return;
+  gridObserver = new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    renderLimit.value += PAGE;
+    // Observe again after the new cards render: if the end is still near, the initial callback adds another page.
+    gridObserver.unobserve(el);
+    requestAnimationFrame(() => requestAnimationFrame(() => gridObserver?.observe(el)));
+  }, { rootMargin: '1200px' });
+  gridObserver.observe(el);
 });
 const watching = computed(() => files.value.find((f) => f.id === watchingId.value) || null);
 
@@ -295,15 +373,21 @@ const watching = computed(() => files.value.find((f) => f.id === watchingId.valu
 // home page. The watch page itself stays mounted in "mini" mode, so it is the same <video> element.
 const miniId = ref(null);
 const playerPlaying = ref(false); // reported by the player on the watch page
+let forceMini = false; // the player was dragged down: keep it in the mini player even when paused (like YouTube)
 const miniItem = computed(() => (miniId.value && files.value.find((f) => f.id === miniId.value)) || null);
 const playerItem = computed(() => watching.value || miniItem.value);
 // Sync: decided at the moment the watch page is left, before anything else (e.g. resetView) runs.
 watch(watchingId, (now, before) => {
+  const keep = forceMini;
+  forceMini = false;
   if (now) { miniId.value = null; return; }
   const left = before && files.value.find((f) => f.id === before);
   const kind = left && kindOf(left);
-  miniId.value = left && playerPlaying.value && (kind === 'video' || kind === 'audio') ? left.id : null;
+  miniId.value = left && (playerPlaying.value || keep) && (kind === 'video' || kind === 'audio') ? left.id : null;
 }, { flush: 'sync' });
+const minimizeWatch = () => { forceMini = true; closeWatch(); };
+// Phone: the watch page is a layer over the home page, which stays in place (and scrolled) underneath.
+watch([watchingId, isPhone], ([w, phone]) => document.documentElement.classList.toggle('watch-open', !!w && phone), { immediate: true });
 const closeMini = () => { miniId.value = null; };
 // Back to the full watch page (not counted as a new view).
 const expandMini = () => {
@@ -403,6 +487,7 @@ const run = async (fn) => {
 
 onMounted(async () => {
   window.addEventListener('resize', onResize);
+  window.addEventListener('scroll', onScroll, { passive: true });
   window.addEventListener('keydown', onDrawerKey, true); // capture: Esc closes the drawer before anything else
   window.addEventListener('popstate', onPopState);
   window.addEventListener('keydown', onSelectionKey);
@@ -428,7 +513,7 @@ onMounted(async () => {
   }
   navigate('replace');
 });
-onUnmounted(() => { window.removeEventListener('resize', onResize); window.removeEventListener('keydown', onDrawerKey, true); stopPolling(); stopHeartbeat(); window.removeEventListener('popstate', onPopState); window.removeEventListener('keydown', onSelectionKey); });
+onUnmounted(() => { gridObserver?.disconnect(); window.removeEventListener('resize', onResize); window.removeEventListener('scroll', onScroll); window.removeEventListener('keydown', onDrawerKey, true); stopPolling(); stopHeartbeat(); window.removeEventListener('popstate', onPopState); window.removeEventListener('keydown', onSelectionKey); });
 
 // The server always works inside a session. Without a password it is view-only:
 // only unencrypted images/videos are shown. Logging in is an optional step on top of that.
@@ -603,12 +688,13 @@ function navigate(mode = 'push', extra) {
   if (mode === 'push' && sameView(history.state, s)) return; // no duplicate entries for the same view
   if (mode === 'push') {
     // Remember how far the page we are leaving was scrolled, so Back returns to the same spot.
-    if (history.state?.pv) history.replaceState({ ...history.state, scrollY: window.scrollY }, '');
+    if (history.state?.pv) history.replaceState({ ...history.state, scrollY: window.scrollY, limit: renderLimit.value, pageFs: undefined }, ''); // Back from the new view leaves the image viewer's page fullscreen
+    const overHome = isPhone.value && (s.watch || history.state?.watch); // phone: the watch page is a layer, home keeps its place
     history.pushState(s, '');
     // A new view starts at the top (Back/Forward restore the saved position instead, in applyState).
-    nextTick(() => window.scrollTo({ top: 0 }));
+    if (!overHome) nextTick(() => window.scrollTo({ top: 0 }));
   } else {
-    history.replaceState({ ...s, scrollY: history.state?.scrollY ?? 0 }, '');
+    history.replaceState({ ...s, scrollY: history.state?.scrollY ?? 0, limit: history.state?.limit }, '');
   }
 }
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
@@ -636,8 +722,16 @@ async function applyState(s) {
     const exists = !!s.watch && files.value.some((f) => f.id === s.watch);
     watchingId.value = exists ? s.watch : null;
     if (s.watch && !exists) history.replaceState(snapshot(), ''); // that file was deleted or renamed
-    const y = watchingId.value ? 0 : s.scrollY || 0;
-    nextTick(() => window.scrollTo({ top: y }));
+    const y = watchingId.value ? (isPhone.value ? null : 0) : s.scrollY || 0; // phone: home stays put under the watch page
+    // Render as many cards as were shown before, so the saved scroll position exists again.
+    restoreLimit = s.limit || 0;
+    if (restoreLimit > renderLimit.value) renderLimit.value = restoreLimit;
+    nextTick(() => {
+      restoreLimit = 0;
+      if (y === null) return;
+      if (switching.value) pendingScroll = y; // the skeleton is up: scroll after the cards replace it
+      else window.scrollTo({ top: y });
+    });
   } finally {
     applying = false;
   }
@@ -937,6 +1031,26 @@ const submitMove = () => {
   });
 };
 
+// Bulk delete of the selected encrypted files (plain files are left alone; delete those in File Explorer).
+const removeSelected = () => {
+  const items = selectedEncrypted.value;
+  if (!items.length) return;
+  const plain = selectedPlain.value.length;
+  const msg = `Xóa vĩnh viễn ${items.length} file mã hóa (${formatSize(items.reduce((n, f) => n + f.size, 0))})? Không thể hoàn tác.`
+    + (plain ? `\n\n${plain} file thường đã chọn sẽ không bị xóa (hãy xóa bằng File Explorer).` : '');
+  if (!confirm(msg)) return;
+  run(async () => {
+    const r = await api('/api/files/delete', { json: { ids: items.map((f) => f.id) } });
+    const gone = new Set(r.deleted);
+    if (watchingId.value && gone.has(watchingId.value)) { watchingId.value = null; navigate('replace'); }
+    if (miniId.value && gone.has(miniId.value)) miniId.value = null;
+    clearSelection();
+    await refreshFiles();
+    if (r.failed.length) error.value = `Đã xóa ${r.deleted.length} file. ${r.failed.length} file lỗi: ${r.failed.map((f) => `${f.name} (${f.error})`).join('; ')}`;
+    else notice.value = `Đã xóa ${r.deleted.length} file.`;
+  });
+};
+
 const removeFile = (file) => {
   if (!confirm(`Xóa vĩnh viễn file mã hóa của "${file.name}"? Không thể hoàn tác.`)) return;
   run(async () => {
@@ -986,22 +1100,24 @@ const removeFile = (file) => {
   </div>
 
   <!-- ============ Library ============ -->
-  <div v-else :class="['app', { 'side-docked': sideMode === 'docked', 'side-rail': showRail, 'drawer-open': drawerOpen && sideMode === 'overlay' }]">
-    <header class="topbar">
+  <div v-else :class="['app', { 'side-docked': sideMode === 'docked', 'side-rail': showRail, 'drawer-open': drawerOpen && sideMode === 'overlay', watching: !!watching, 'top-hidden': topHidden }]">
+    <header :class="['topbar', { 'search-open': searchOpen }]">
       <div class="top-left">
-        <button class="icon-btn" title="Menu" @click="toggleMenu"><Icon name="menu" /></button>
+        <button class="icon-btn menu-btn" title="Menu" @click="toggleMenu"><Icon name="menu" /></button>
         <div class="brand" role="button" @click="selectNav(() => { kindFilter = 'all'; statusFilter = 'all'; album = null; })">
           <div class="brand-mark"><Icon name="shield" :size="18" /></div><strong>PrivateVault</strong>
         </div>
       </div>
+      <button class="icon-btn search-back" title="Đóng tìm kiếm" @click="closeSearch"><Icon name="arrow-left" /></button>
       <div class="searchbar">
         <div class="search-field">
-          <input ref="searchInput" v-model="search" placeholder="Tìm kiếm theo tên file hoặc thư mục" @keyup.enter="watchingId && closeWatch()" />
+          <input ref="searchInput" v-model="search" type="search" enterkeyhint="search" placeholder="Tìm kiếm theo tên file hoặc thư mục" @keyup.enter="submitSearch" />
           <button v-if="search" class="search-clear" type="button" title="Xóa tìm kiếm" @click="search = ''; searchInput?.focus()"><Icon name="close" :size="20" /></button>
         </div>
-        <button class="search-btn" title="Tìm kiếm" @click="watchingId && closeWatch()"><Icon name="search" /></button>
+        <button class="search-btn" title="Tìm kiếm" @click="submitSearch()"><Icon name="search" /></button>
       </div>
       <div class="top-right">
+        <button :class="['icon-btn', 'search-toggle', { on: search }]" title="Tìm kiếm" @click="openSearch"><Icon name="search" /></button>
         <button v-if="!hasPassword" class="btn" title="Đăng nhập" @click="openUnlock"><Icon name="unlock" :size="16" /> <span class="hide-sm">Đăng nhập</span></button>
         <AccountMenu
           :username="hasPassword ? username : ''"
@@ -1106,6 +1222,7 @@ const removeFile = (file) => {
         :can-encrypt="hasPassword"
         :me="me"
         @back="closeWatch"
+        @minimize="minimizeWatch"
         @open="onWatchOpen"
         @playing="(p) => { playerPlaying = p; }"
         @expand="expandMini"
@@ -1119,7 +1236,7 @@ const removeFile = (file) => {
         @move="(it) => openMoveDialog([it])"
       />
 
-      <template v-if="!watching">
+      <template v-if="!watching || isPhone">
         <div v-if="selecting" class="selbar">
           <button class="icon-btn" title="Thoát chế độ chọn (Esc)" @click="clearSelection"><Icon name="close" /></button>
           <div class="selbar-text">
@@ -1135,6 +1252,9 @@ const removeFile = (file) => {
           </button>
           <button v-if="selectedEncrypted.length" class="btn" :disabled="jobRunning" title="Giải mã và lưu thành file thường" @click="openExportDialog(selectedEncrypted)">
             <Icon name="download" :size="16" /> Xuất {{ selectedEncrypted.length }} file
+          </button>
+          <button v-if="selectedEncrypted.length" class="btn danger" :disabled="jobRunning" title="Xóa vĩnh viễn các file mã hóa đã chọn" @click="removeSelected">
+            <Icon name="trash" :size="16" /> Xóa {{ selectedEncrypted.length }} file
           </button>
           <button class="btn primary" :disabled="!selectedPlain.length || jobRunning" @click="openEncryptDialog(selectedPlain)">
             <Icon name="lock" :size="16" /> Mã hóa{{ selectedPlain.length ? ` ${selectedPlain.length} file` : '' }}
@@ -1173,7 +1293,13 @@ const removeFile = (file) => {
           </select>
         </div>
 
-        <div v-if="!visibleFiles.length" class="empty">
+        <div v-if="switching" class="grid" aria-busy="true">
+          <div v-for="i in skeletonCount" :key="i" class="card skel">
+            <div class="thumb"><div class="thumb-ph shimmer"></div></div>
+            <div class="card-body"><div class="card-avatar"></div><div class="card-text"><div class="skel-line"></div><div class="skel-line short"></div></div></div>
+          </div>
+        </div>
+        <div v-else-if="!visibleFiles.length" class="empty">
           <div class="empty-icon"><Icon :name="collection === 'liked' ? 'heart' : currentPlaylist ? 'playlist' : 'video'" :size="34" /></div>
           <h2>{{ !files.length ? 'Thư mục chưa có ảnh hoặc video'
             : collection === 'liked' ? 'Chưa thích video nào ở đây'
@@ -1212,8 +1338,18 @@ const removeFile = (file) => {
           />
           </template>
         </div>
+        <div v-if="!switching && hasMore" ref="gridEnd" class="grid-end"></div>
       </template>
     </main>
+
+    <!-- Phone: bottom navigation bar, like YouTube's app -->
+    <nav class="bottom-nav" aria-label="Điều hướng">
+      <button :class="{ on: kindFilter === 'all' && statusFilter === 'all' && album === null }" @click="bottomNav(() => { kindFilter = 'all'; statusFilter = 'all'; album = null; })"><Icon name="home" :size="22" /><span>Trang chủ</span></button>
+      <button :class="{ on: kindFilter === 'video' }" @click="bottomNav(() => { kindFilter = 'video'; })"><Icon name="video" :size="22" /><span>Video</span></button>
+      <button :class="{ on: kindFilter === 'image' }" @click="bottomNav(() => { kindFilter = 'image'; })"><Icon name="image" :size="22" /><span>Ảnh</span></button>
+      <button :class="{ on: kindFilter === 'audio' }" @click="bottomNav(() => { kindFilter = 'audio'; })"><Icon name="music" :size="22" /><span>Âm thanh</span></button>
+      <button :class="{ on: album !== null || statusFilter !== 'all' }" @click="drawerOpen = true"><Icon name="folder" :size="22" /><span>Thư mục</span></button>
+    </nav>
 
     <!-- Bulk job progress -->
     <div v-if="job && (jobRunning || !jobDismissed)" :class="['job-toast', { 'above-mini': miniItem && !watching }]">
