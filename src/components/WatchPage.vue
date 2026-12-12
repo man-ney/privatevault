@@ -5,21 +5,29 @@ import MediaCard from './MediaCard.vue';
 import VideoPlayer from './VideoPlayer.vue';
 import Icon from './Icon.vue';
 import { isPhone } from '../phone.js';
-import { formatDate, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
+import { folderAvatar, formatDate, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
 import { PRIORITY as HEIC_PRIORITY, heicBitmap, heicPreview, isHeicMime } from '../heic.js';
+import { describe } from '../mediainfo.js';
 
 const props = defineProps({
   item: { type: Object, required: true },
   items: { type: Array, required: true },
   all: { type: Array, default: () => [] }, // every file of the library, for suggestions after `items`
   mediaUrl: { type: Function, required: true },
+  loadInfo: { type: Function, default: null }, // item -> Promise of its metadata (EXIF, tags, codecs…)
   canEncrypt: Boolean,
   me: { type: Object, default: null }, // logged-in user's { likes, views, playlists }; null when not logged in
   // Mini player: back on the home page, the video keeps playing in a small window in the corner (like YouTube).
   // The page stays mounted, so it is the very same <video> element: playback goes on without a break.
   mini: Boolean,
 });
-const emit = defineEmits(['back', 'open', 'encrypt', 'export', 'remove', 'like', 'save', 'rename', 'move', 'playing', 'expand', 'close-mini', 'minimize']);
+const emit = defineEmits(['back', 'open', 'encrypt', 'export', 'remove', 'like', 'save', 'rename', 'move', 'playing', 'expand', 'close-mini', 'minimize', 'folder']);
+const channelAvatar = computed(() => folderAvatar(props.item.album));
+// Files directly in the item's folder (what its folder page shows first), like a channel's video count.
+const folderCount = computed(() => {
+  const a = props.item.album || '';
+  return (props.all.length ? props.all : props.items).filter((f) => (f.album || '') === a).length;
+});
 const liked = computed(() => !!props.me?.likes[props.item.key]);
 const views = computed(() => props.me?.views[props.item.key]?.c || 0);
 // When the item was viewed before this visit: captured as the item opens, before this view is recorded.
@@ -28,6 +36,23 @@ watch(() => props.item.key, () => {
   const v = props.me?.views[props.item.key];
   lastSeen.value = v ? new Date(v.t).toISOString() : '';
 }, { immediate: true });
+// Metadata of the file for the description box, kept for the files already opened in this page's lifetime.
+const infoCache = new Map();
+const info = ref(null);
+const descOpen = ref(false);
+watch(() => props.item.id, async (id) => {
+  descOpen.value = false;
+  const cacheKey = `${id}|${props.item.size}`;
+  info.value = infoCache.get(cacheKey) || null;
+  if (info.value || !props.loadInfo) return;
+  try {
+    const data = await props.loadInfo(props.item);
+    if (infoCache.size > 300) infoCache.delete(infoCache.keys().next().value);
+    infoCache.set(cacheKey, data);
+    if (props.item.id === id) info.value = data;
+  } catch { /* no metadata: the box shows the basics only */ }
+}, { immediate: true });
+const desc = computed(() => describe(props.item, info.value));
 const saved = computed(() => !!props.me?.playlists.some((p) => p.items.includes(props.item.key)));
 const moreOpen = ref(false);
 const moreEl = ref(null);
@@ -398,6 +423,11 @@ const onKey = (e) => {
   if (!playable.value) {
     if (e.key === 'ArrowRight' && nextItem.value) emit('open', nextItem.value);
     if (e.key === 'ArrowLeft' && prevItem.value) emit('open', prevItem.value);
+    // Fullscreen photo viewer: Page Down / Page Up step through the files too (like the video player).
+    if (isFullscreen.value && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const to = e.key === 'PageDown' ? nextItem.value : e.key === 'PageUp' ? prevItem.value : null;
+      if (to) { e.preventDefault(); emit('open', to); }
+    }
   }
   if (kind.value === 'image' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomStep(1.5); }
@@ -500,11 +530,15 @@ onBeforeUnmount(() => {
       <template v-else>
       <h1 class="watch-title">{{ item.name }}</h1>
       <div class="watch-bar">
-        <div class="watch-channel">
-          <div class="avatar"><Icon name="folder" :size="18" /></div>
+        <!-- The folder plays the part of YouTube's channel: clicking it opens the folder's page -->
+        <div class="watch-channel" role="link" tabindex="0" title="Mở trang thư mục"
+          @click="emit('folder', item.album || '')" @keydown.enter="emit('folder', item.album || '')">
+          <div class="avatar" :style="channelAvatar ? { background: channelAvatar.color, color: '#fff' } : null">
+            <template v-if="channelAvatar">{{ channelAvatar.letter }}</template><Icon v-else name="folder" :size="18" />
+          </div>
           <div>
             <strong>{{ item.album || 'Thư mục gốc' }}</strong>
-            <small>{{ formatSize(item.size) }}</small>
+            <small>{{ folderCount }} file · {{ formatSize(item.size) }}</small>
           </div>
         </div>
         <div class="watch-actions">
@@ -536,6 +570,12 @@ onBeforeUnmount(() => {
           <template v-if="me">{{ formatViews(views, true) }}&nbsp;&nbsp;</template>{{ formatDate(item.date) }}
         </strong>
         <span v-if="me && lastSeen" class="muted"> · Bạn xem lần trước {{ timeAgo(lastSeen) }}</span>
+        <div v-if="desc.summary" class="desc-summary">{{ desc.summary }}</div>
+        <p v-for="(t, k) in desc.texts" :key="k" :class="['desc-text', { clamp: !descOpen }]">{{ t }}</p>
+        <dl v-if="descOpen" class="desc-rows">
+          <template v-for="r in desc.rows" :key="r.label"><dt>{{ r.label }}</dt><dd>{{ r.value }}</dd></template>
+        </dl>
+        <button class="desc-more" @click="descOpen = !descOpen">{{ descOpen ? 'Ẩn bớt' : 'Thông tin chi tiết' }}</button>
       </div>
       </template>
     </div>
@@ -562,6 +602,7 @@ onBeforeUnmount(() => {
           @remove="emit('remove', it)"
           @rename="emit('rename', it)"
           @move="emit('move', it)"
+          @folder="(a) => emit('folder', a)"
         />
       </template>
       <div v-if="upNextMore" ref="upNextEnd" class="side-end"></div>

@@ -8,6 +8,7 @@ const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const pvf = require('./pvfile.cjs');
 const exif = require('./exifthumb.cjs');
+const { readMediaInfo } = require('./mediainfo.cjs');
 const { UserData, GuestData, LIMITS: USER_LIMITS } = require('./userdata.cjs');
 const remote = require('./remote.cjs');
 let guestStore = null; // Promise<GuestData>, shared by all view-only sessions
@@ -296,14 +297,55 @@ async function findVaultDir(dir) {
   return named ? path.join(dir, named.name) : null;
 }
 
-// Scans folder `dir` and its vault subfolder for encrypted files that open with this session's password.
+// Vault folders deeper in the library (a subfolder that is itself a library with its own vault, e.g.
+// "Du lịch/hfdata"), found by content like findVaultDir. `skip` = folders already handled (the library's own vault).
+// Each result: { dir, rel, base, pure }. `base` = the folder (relative to the root) the files' albums are relative
+// to: the vault's parent, or the folder itself when encrypted files sit next to other media (0.2.0 layout).
+// `pure` = holds nothing but encrypted files: hidden from the folder tree and not searched any further.
+async function findNestedVaults(root, skip, limit = 200000) {
+  const found = [];
+  let visited = 0;
+  const walk = async (dir, rel) => {
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    if ((visited += entries.length) > limit) return;
+    const subs = entries.filter((e) => e.isDirectory() && !isSkippedDir(e.name));
+    if (rel && entries.some((e) => (e.isFile() || e.isSymbolicLink()) && isVaultExt(e.name)) && await containsPvf(dir)) {
+      const pure = !subs.length && !entries.some((e) => MEDIA_BY_EXT[path.extname(e.name).toLowerCase()]);
+      const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+      found.push({ dir, rel, base: pure ? parent : rel, pure });
+      if (pure) return;
+    }
+    for (const e of subs) {
+      const full = path.join(dir, e.name);
+      if (!skip.has(full)) await walk(full, rel ? `${rel}/${e.name}` : e.name);
+    }
+  };
+  await walk(root, '');
+  return found;
+}
+// The album stored inside a file is relative to the library its vault belongs to (`base`); in memory it is
+// relative to the open folder.
+const joinAlbum = (base, album) => (base ? (album ? `${base}/${album}` : base) : album || '');
+const diskAlbum = (base, album) => {
+  if (!base || !album) return album;
+  if (album === base) return '';
+  return album.startsWith(`${base}/`) ? album.slice(base.length + 1) : album;
+};
+
+// Scans folder `dir`, its vault subfolder and any vault folder deeper inside for encrypted files that open with
+// this session's password.
 async function scanFolder(s, dir) {
   const isVaultDir = isVaultName(path.basename(dir));
   const sub = isVaultDir ? null : await findVaultDir(dir);
+  const nested = isVaultDir ? [] : await findNestedVaults(dir, new Set(sub ? [sub] : []));
   await recoverRenames(dir);
   if (sub) await recoverRenames(sub);
+  for (const v of nested) await recoverRenames(v.dir);
   const direct = await listPvf(dir);
   const inSub = sub ? await listPvf(sub) : [];
+  const inNested = [];
+  for (const v of nested) for (const n of await listPvf(v.dir)) inNested.push({ id: `${v.rel}/${n}`, full: path.join(v.dir, n), base: v.base });
   // Folders created by 0.2.0 keep encrypted files directly inside; keep writing there if no subfolder exists yet.
   // Without any vault yet, `target` is provisional: prepareVault() creates it with the user's name on first write.
   const target = isVaultDir || (direct.length > 0 && !sub) ? dir : (sub || path.join(dir, VAULT_DIR));
@@ -313,10 +355,11 @@ async function scanFolder(s, dir) {
   const candidates = !s.password ? [] : [
     ...direct.map((n) => ({ id: n, full: path.join(dir, n) })),
     ...inSub.map((n) => ({ id: prefix + n, full: path.join(sub, n) })),
+    ...inNested,
   ];
   const files = new Map();
   let locked = 0, invalid = 0;
-  await mapLimit(candidates, 8, async ({ id, full }) => {
+  await mapLimit(candidates, 8, async ({ id, full, base = '' }) => {
     let info;
     try { info = await pvf.readInfo(full); } catch { invalid++; return; }
     let key;
@@ -325,7 +368,8 @@ async function scanFolder(s, dir) {
       const meta = pvf.openMeta(key, info);
       if (!meta) { locked++; return; }
       delete info.metaRecord;
-      files.set(id, { id, path: full, info, meta });
+      if (base) meta.album = joinAlbum(base, meta.album);
+      files.set(id, { id, path: full, info, meta, base });
     } catch { invalid++; }
   });
   // Reuse the salt of an existing file for new imports so a folder doesn't accumulate one salt
@@ -333,7 +377,10 @@ async function scanFolder(s, dir) {
   // Only salts of current-format (username + password) files are reused.
   const reusable = [...files.values()].find((f) => f.info.version === pvf.VERSION && f.info.kdf.N >= pvf.DEFAULT_KDF.N && f.info.kdf.r >= pvf.DEFAULT_KDF.r);
   if (reusable) s.writeKdf = reusable.info.kdf;
-  const folder = { path: dir, target, prefix, vaultExists, vaultError: '', files, locked, invalid, plain: new Map(), already: 0, usedDirs: new Map(), dirs: [] };
+  const folder = {
+    path: dir, target, prefix, vaultExists, vaultError: '', files, locked, invalid, plain: new Map(), already: 0, usedDirs: new Map(), dirs: [],
+    hiddenDirs: nested.filter((v) => v.pure).map((v) => v.dir), // vault folders deeper inside: not shown as folders
+  };
   applyPlain(folder, await scanPlain(folder));
   return folder;
 }
@@ -424,6 +471,7 @@ async function scanPlain(folder, limit = 200000) {
   const known = new Set();
   for (const f of folder.files.values()) if (f.meta.source) known.add(sourceKey(f.meta.source));
   const found = [];
+  const hidden = new Set((folder.hiddenDirs || []).map((d) => d.toLowerCase()));
   let visited = 0;
   const walk = async (dir, rel) => {
     let entries;
@@ -432,7 +480,7 @@ async function scanPlain(folder, limit = 200000) {
       if (++visited > limit) throw new HttpError(400, 'Thư mục có quá nhiều file để quét. Hãy chọn thư mục nhỏ hơn.');
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (full === folder.target) continue;
+        if (full === folder.target || hidden.has(full.toLowerCase())) continue;
         if (!usedDirs.has(e.name.toLowerCase())) usedDirs.set(e.name.toLowerCase(), rel ? `${rel}/${e.name}` : e.name);
         if (isSkippedDir(e.name) || isVaultName(e.name)) continue;
         dirs.push(rel ? `${rel}/${e.name}` : e.name);
@@ -1163,9 +1211,10 @@ async function moveUserKeys(s, from, to) {
 async function setMeta(s, entry, changes) {
   const key = s.keyFn(await s.key(entry.info.kdf, entry.info.version));
   const m = { ...entry.meta, ...changes };
+  const album = diskAlbum(entry.base, m.album);
   const meta = {
     name: m.name, mime: m.mime, size: m.size, addedAt: m.addedAt,
-    ...(m.album ? { album: m.album } : {}), ...(m.source ? { source: m.source } : {}),
+    ...(album ? { album } : {}), ...(m.source ? { source: m.source } : {}),
   };
   try {
     entry.info = await pvf.rewriteMeta(entry.path, entry.info, key(), meta);
@@ -1285,6 +1334,13 @@ app.post('/api/folders/rename', requireFolder, requirePassword, json, folderRout
   }
   if (await pathExists(full)) {
     try { await fs.rename(full, to); } catch (e) { throw folderBusy(e); }
+    // Vault folders inside it moved along.
+    const moved = (p) => (p.toLowerCase().startsWith(full.toLowerCase() + path.sep) ? to + p.slice(full.length) : p);
+    folder.hiddenDirs = (folder.hiddenDirs || []).map(moved);
+    for (const entry of folder.files.values()) {
+      entry.path = moved(entry.path);
+      if (entry.base && underAlbum(entry.base, rel)) entry.base = newRel + entry.base.slice(rel.length);
+    }
   }
   // Encrypted files from this folder (and its subfolders) follow it.
   const failed = [];
@@ -1457,6 +1513,60 @@ app.get('/api/thumb/:id', requireFolder, route(async (req, res) => {
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('X-Orientation', String(t.orientation));
   res.end(t.data);
+}));
+
+// Descriptive metadata of a file (EXIF, container, tags), read from the few parts of the file that hold it.
+// For an encrypted file the 4 MiB chunks are decrypted on demand and the last few are kept for nearby reads.
+app.get('/api/info/:id', requireFolder, route(async (req, res) => {
+  const s = req.s;
+  const entry = s.folder.files.get(req.params.id);
+  const plainItem = entry ? null : s.folder.plain.get(req.params.id);
+  if (!entry && !plainItem) throw new HttpError(404, 'Không tìm thấy file.');
+  let reader, close = async () => {};
+  if (entry) {
+    const key = await s.key(entry.info.kdf, entry.info.version);
+    const size = entry.meta.size, cs = entry.info.chunkSize;
+    const chunks = new Map();
+    const chunk = async (i) => {
+      if (chunks.has(i)) return chunks.get(i);
+      const parts = [];
+      for await (const b of pvf.streamRange(entry.path, entry.info, size, s.keyFn(key), i * cs, Math.min(size, (i + 1) * cs) - 1)) parts.push(b);
+      const data = Buffer.concat(parts);
+      if (chunks.size >= 4) chunks.delete(chunks.keys().next().value);
+      chunks.set(i, data);
+      return data;
+    };
+    reader = {
+      size,
+      async read(pos, len) {
+        const end = Math.min(size, pos + len);
+        if (pos < 0 || pos >= end) return Buffer.alloc(0);
+        const out = [];
+        for (let i = Math.floor(pos / cs); i * cs < end; i++) {
+          const c = await chunk(i);
+          out.push(c.subarray(Math.max(0, pos - i * cs), Math.min(c.length, end - i * cs)));
+        }
+        return out.length === 1 ? out[0] : Buffer.concat(out);
+      },
+    };
+  } else {
+    const handle = await fs.open(plainItem.full, 'r');
+    const { size } = await handle.stat();
+    close = () => handle.close();
+    reader = {
+      size,
+      async read(pos, len) {
+        const n = Math.max(0, Math.min(len, size - pos));
+        if (pos < 0 || !n) return Buffer.alloc(0);
+        const b = Buffer.alloc(n);
+        const { bytesRead } = await handle.read(b, 0, n, pos);
+        return b.subarray(0, bytesRead);
+      },
+    };
+  }
+  try {
+    res.json(await readMediaInfo(reader, entry ? entry.meta.mime : plainItem.mime));
+  } finally { await close(); }
 }));
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Không tìm thấy API.' }));

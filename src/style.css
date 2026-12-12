@@ -450,6 +450,14 @@ button.tree-caret:hover { background: var(--hover); color: var(--text); }
 /* watch page description box (views + date), like YouTube */
 .watch-desc { margin-top: 12px; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); font-size: 14px; }
 .watch-desc strong { font-weight: 600; }
+.desc-summary { margin-top: 4px; font-weight: 600; overflow-wrap: anywhere; }
+.desc-text { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.desc-text.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.desc-rows { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 12px 0 0; font-size: 13.5px; }
+.desc-rows dt { color: var(--muted); }
+.desc-rows dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.desc-more { display: block; margin-top: 8px; padding: 0; border: 0; background: none; font: inherit; font-weight: 600; cursor: pointer; color: inherit; }
+.desc-more:hover { text-decoration: underline; }
 
 /* account menu (auto logout setting) */
 .user-wrap { position: relative; }
@@ -730,6 +738,8 @@ button, a, label, .card, .chip { -webkit-tap-highlight-color: transparent; }
   .watch-actions::-webkit-scrollbar { display: none; }
   .watch-actions > * { flex: none; }
   .watch-desc { margin-top: 12px; font-size: 13px; }
+  .desc-rows { grid-template-columns: 1fr; gap: 2px; }
+  .desc-rows dd { margin-bottom: 6px; }
   .watch-side { padding: 0; margin-top: 18px; }
   .side-head, .side-sub { padding: 0 12px; }
   .side-sub { margin-top: 0; }
@@ -786,3 +796,26 @@ button, a, label, .card, .chip { -webkit-tap-highlight-color: transparent; }
 .player.page-fs .img-bar { padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
 html.page-fs, html.page-fs body { overflow: hidden; overscroll-behavior: none; }
 .img-pos { white-space: nowrap; }
+
+/* folder page header, like a YouTube channel page */
+.channel-head { display: flex; align-items: center; gap: 24px; padding: 8px 0 18px; }
+.channel-avatar { flex: none; width: 112px; height: 112px; border-radius: 50%; background: var(--surface-2); color: #fff; display: grid; place-items: center; font-size: 48px; font-weight: 600; }
+.channel-avatar:not([style]) { color: var(--accent); }
+.channel-info { min-width: 0; }
+.channel-info h1 { margin: 2px 0 6px; font-size: 30px; line-height: 1.2; overflow-wrap: anywhere; }
+.channel-crumbs { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.channel-crumbs a { color: inherit; text-decoration: none; }
+.channel-crumbs a:hover { color: var(--text); text-decoration: underline; }
+.channel-subs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.channel-subs .chip-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+.watch-channel { cursor: pointer; border-radius: 10px; }
+.watch-channel:hover strong { text-decoration: underline; }
+.card-folder { cursor: pointer; }
+.card-folder:hover { color: var(--text); }
+.card-avatar { cursor: pointer; }
+@media (max-width: 640px) {
+  .channel-head { gap: 14px; padding: 4px 12px 10px; }
+  .channel-avatar { width: 64px; height: 64px; font-size: 28px; }
+  .channel-info h1 { font-size: 20px; margin-bottom: 4px; }
+  .channel-subs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-right: -12px; padding-right: 12px; }
+}

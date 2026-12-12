@@ -7,7 +7,7 @@ import FolderTree from './components/FolderTree.vue';
 import AccountMenu from './components/AccountMenu.vue';
 import { currentTheme, applyTheme } from './theme.js';
 import { clearThumbs } from './thumbs.js';
-import { formatSize, kindOf } from './format.js';
+import { folderAvatar, formatSize, kindOf } from './format.js';
 import { isPhone } from './phone.js';
 
 const token = ref('');
@@ -231,6 +231,38 @@ watch(album, (a) => {
   expanded.value = s;
 });
 const selectFolderNode = (p) => selectNav(() => { album.value = p; });
+// A folder's page, like a YouTube channel: every file of the folder (and its subfolders), no other filter.
+// Opened from the folder of the watch page or of a card; a playing video continues in the mini player.
+const openFolderPage = (p) => selectNav(() => {
+  album.value = p; kindFilter.value = 'all'; statusFilter.value = 'all'; collection.value = 'all'; search.value = '';
+  window.scrollTo({ top: 0 });
+});
+// Header of the folder page: avatar, name, the path above it, counts, and its subfolders.
+const albumPage = computed(() => {
+  const a = album.value;
+  if (a === null || !folder.value) return null;
+  const c = { video: 0, image: 0, audio: 0, size: 0, direct: 0, all: 0 };
+  for (const f of files.value) {
+    if (!inAlbum(f.album, a)) continue;
+    const k = kindOf(f);
+    if (k in c) c[k]++;
+    c.size += f.size; c.all++;
+    if (f.album === a) c.direct++;
+  }
+  let children = folderTree.value;
+  if (a) for (const part of a.split('/')) children = children.find((n) => n.name === part)?.children || [];
+  const parts = a ? a.split('/') : [];
+  const stats = [c.video && `${c.video} video`, c.image && `${c.image} ảnh`, c.audio && `${c.audio} âm thanh`, c.all && formatSize(c.size)].filter(Boolean);
+  return {
+    name: parts.length ? parts[parts.length - 1] : 'Thư mục gốc',
+    crumbs: parts.slice(0, -1).map((name, i) => ({ name, path: parts.slice(0, i + 1).join('/') })),
+    avatar: folderAvatar(a),
+    stats: stats.length ? stats.join(' · ') : 'Chưa có file nào',
+    // Root ('') shows only its own files: say so when the subfolders hold more.
+    note: a === '' && files.value.length > c.all ? 'Chỉ các file nằm trực tiếp trong thư mục gốc' : '',
+    children,
+  };
+});
 
 const plainFiles = computed(() => files.value.filter((f) => !f.encrypted));
 const sorters = {
@@ -444,6 +476,8 @@ const onSelectionKey = (e) => {
   if (e.key === 'Escape' && selecting.value && !watchingId.value && !document.querySelector('.modal-backdrop')) clearSelection();
 };
 const mediaUrl = (f) => `/api/media/${encodeURIComponent(f.id)}?token=${encodeURIComponent(token.value)}`;
+// Metadata (EXIF, tags, codecs…) shown in the watch page's description box.
+const loadInfo = (f) => api(`/api/info/${encodeURIComponent(f.id)}`);
 
 // ---------- API ----------
 const api = async (url, options = {}) => {
@@ -1219,6 +1253,7 @@ const removeFile = (file) => {
         :items="visibleFiles.length && visibleFiles.some((f) => f.id === playerItem.id) ? visibleFiles : files"
         :all="files"
         :media-url="mediaUrl"
+        :load-info="loadInfo"
         :can-encrypt="hasPassword"
         :me="me"
         @back="closeWatch"
@@ -1234,9 +1269,29 @@ const removeFile = (file) => {
         @remove="removeFile"
         @rename="openRenameDialog"
         @move="(it) => openMoveDialog([it])"
+        @folder="openFolderPage"
       />
 
       <template v-if="!watching || isPhone">
+        <!-- Folder page header, like a YouTube channel page -->
+        <section v-if="albumPage && !selecting" class="channel-head">
+          <div class="channel-avatar" :style="albumPage.avatar ? { background: albumPage.avatar.color } : null">
+            <template v-if="albumPage.avatar">{{ albumPage.avatar.letter }}</template><Icon v-else name="folder" :size="40" />
+          </div>
+          <div class="channel-info">
+            <nav class="channel-crumbs">
+              <a href="#" @click.prevent="openFolderPage(null)">{{ folderName }}</a>
+              <template v-for="c in albumPage.crumbs" :key="c.path"> / <a href="#" @click.prevent="openFolderPage(c.path)">{{ c.name }}</a></template>
+            </nav>
+            <h1>{{ albumPage.name }}</h1>
+            <div class="muted">{{ albumPage.stats }}<template v-if="albumPage.note"> · {{ albumPage.note }}</template></div>
+            <div v-if="albumPage.children.length" class="channel-subs">
+              <button v-for="n in albumPage.children" :key="n.path" class="chip" @click="openFolderPage(n.path)">
+                <Icon name="folder" :size="15" /> <span class="chip-name">{{ n.name }}</span> <small>{{ n.count }}</small>
+              </button>
+            </div>
+          </div>
+        </section>
         <div v-if="selecting" class="selbar">
           <button class="icon-btn" title="Thoát chế độ chọn (Esc)" @click="clearSelection"><Icon name="close" /></button>
           <div class="selbar-text">
@@ -1335,6 +1390,7 @@ const removeFile = (file) => {
             @remove="removeFile"
             @rename="openRenameDialog"
             @move="(it) => openMoveDialog([it])"
+            @folder="openFolderPage"
           />
           </template>
         </div>

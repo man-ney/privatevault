@@ -45,3 +45,12 @@ export function formatViews(n, exact = false) {
   if (!n) return 'Chưa có lượt xem';
   return `${(exact ? exactNum : compactNum).format(n)} lượt xem`;
 }
+
+// "Channel" avatar of a folder, like YouTube's: its first letter on a colour picked from its name (null for the root).
+export function folderAvatar(album) {
+  const name = (album || '').split('/').pop();
+  if (!name) return null;
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return { letter: [...name][0].toUpperCase(), color: `hsl(${h % 360} 42% 46%)` };
+}

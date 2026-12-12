@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { placeMenu } from '../popup.js';
 import { thumbnail } from '../thumbs.js';
-import { formatDuration, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
+import { folderAvatar, formatDuration, formatSize, formatViews, kindOf, timeAgo } from '../format.js';
 import Icon from './Icon.vue';
 import { canHover, isPhone } from '../phone.js';
 
@@ -19,7 +19,7 @@ const props = defineProps({
   liked: Boolean,
   inPlaylist: Boolean, // shown inside a playlist: offer "remove from playlist"
 });
-const emit = defineEmits(['open', 'encrypt', 'export', 'remove', 'select', 'select-start', 'save', 'unlist', 'rename', 'move']);
+const emit = defineEmits(['open', 'encrypt', 'export', 'remove', 'select', 'select-start', 'save', 'unlist', 'rename', 'move', 'folder']);
 const onClick = (e) => {
   if (!props.selecting) emit('open', props.item);
   else if (props.selectable) emit('select', e);
@@ -36,13 +36,13 @@ const menuEl = ref(null);
 // On a phone the menu is a bottom sheet (teleported to <body>), so it needs no placement.
 const toggleMenu = () => { menu.value = !menu.value; if (menu.value && !isPhone.value) nextTick(() => placeMenu(menuEl.value)); };
 // "Channel" avatar like YouTube's mobile feed: the folder's first letter on a colour picked from its name.
-const avatar = computed(() => {
-  const name = (props.item.album || '').split('/').pop();
-  if (!name) return null;
-  let h = 0;
-  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
-  return { letter: [...name][0].toUpperCase(), color: `hsl(${h % 360} 42% 46%)` };
-});
+const avatar = computed(() => folderAvatar(props.item.album));
+// Like YouTube's channel name/avatar: opens the folder's page (outside selection mode).
+const onFolder = (e) => {
+  if (props.selecting) return;
+  e.stopPropagation();
+  emit('folder', props.item.album || '');
+};
 const kind = computed(() => kindOf(props.item));
 let observer = null, hoverTimer = null, request = null, onScreen = false, unmounted = false;
 
@@ -88,14 +88,14 @@ const leave = () => { clearTimeout(hoverTimer); preview.value = false; if (!isPh
       <span v-if="item.encrypted" class="lock-badge" title="Đã mã hóa"><Icon name="lock" :size="14" /></span>
     </div>
     <div class="card-body">
-      <div v-if="!compact" class="card-avatar" :style="avatar ? { background: avatar.color } : null">
+      <div v-if="!compact" class="card-avatar" :style="avatar ? { background: avatar.color } : null" title="Mở thư mục" @click="onFolder">
         <template v-if="avatar">{{ avatar.letter }}</template><Icon v-else name="folder" :size="16" />
       </div>
       <div class="card-text">
         <div class="card-title" :title="item.name">{{ item.name }}</div>
         <!-- Two lines on a wide screen; one line "folder • views • time" on a phone -->
         <div class="card-metas">
-          <div class="card-meta">{{ item.album || 'Thư mục gốc' }}</div>
+          <div class="card-meta"><span class="card-folder" title="Mở thư mục" @click="onFolder">{{ item.album || 'Thư mục gốc' }}</span></div>
           <div class="card-meta">
             <!-- Like YouTube: "1,2 N lượt xem • 3 ngày trước"; the file size is in the tooltip -->
             <span :title="formatSize(item.size)">{{ formatViews(views) }}</span> • {{ timeAgo(item.date) }}

@@ -435,6 +435,9 @@ function onKey(e) {
     case 'i': if (pipSupported) togglePip(); break;
     case 'N': if (props.hasNext) emit('next'); break;
     case 'P': if (props.hasPrev) emit('prev'); break;
+    // In fullscreen, Page Down / Page Up also go to the next / previous file (handy with a presentation clicker).
+    case 'PageDown': if (fullscreen.value && props.hasNext) emit('next'); else handled = false; break;
+    case 'PageUp': if (fullscreen.value && props.hasPrev) emit('prev'); else handled = false; break;
     case '>': changeRate(1); break;
     case '<': changeRate(-1); break;
     case '.': if (v?.paused) seekTo(v.currentTime + 1 / 30); else handled = false; break;

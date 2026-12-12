@@ -1,107 +1,343 @@
 # PrivateVault (0.2.0)
 
-PrivateVault is a local-only encrypted photo/video library. The UI is Vue 3 in Chrome/Edge; a local Node.js server handles file access and cryptography. It does not use Electron.
+PrivateVault is an **encrypted photo / video / audio library that runs entirely on your own computer**. The UI is a YouTube-style Vue 3 web app opened in Chrome/Edge; a local Node.js server handles file access and cryptography. It does not use Electron and never sends data to the Internet.
 
-## How it works
+- Original files are encrypted with AES-256-GCM into `<random-id>.pmhf` files inside a **vault folder** (`hfdata` by default).
+- Each user (username + password) sees only their own files. One folder can hold several users' vaults without anyone learning what the others have.
+- Watch on the computer itself, or from your own phone through Tailscale (HTTPS, no port opened to the Internet).
 
-1. **Choose a folder** (the home screen), by typing an absolute path or using the built-in folder browser (it can also create folders). Without logging in, the app shows only unencrypted images/videos; encrypted files are not even opened, and import/encryption is disabled.
-2. **Log in (optional)** with the **Đăng nhập** button in the top bar, using a **username + password** (password at least 12 characters). Together they open the encrypted files made with that account and enable encryption. Usernames are case-insensitive and trimmed; they are never stored in the files. The current folder is rescanned in place. **Đăng xuất** wipes the password and keys from memory and keeps showing the same folder view-only.
-3. The library shows, in one video-site style grid, every ordinary image/video in the folder and its subfolders **plus** every `.pvf` file that opens with your password. Encrypted files made with a different password are silently hidden (the app does not even report how many there are), so one folder can hold separate libraries per password. Encrypted items carry a lock badge; a plain file that already has an encrypted copy is shown only once. Thumbnails and video previews are generated in the browser and kept only in memory.
-4. **Import** photos/videos: each one becomes its own encrypted `<random-id>.pmhf` file in the folder's vault subfolder (see below). The original file is not modified or deleted.
-5. **Encrypt all**: when the chosen folder (or any subfolder) contains unencrypted images/videos, a card offers to encrypt all of them into the vault subfolder as a background job with progress and cancel. An optional checkbox deletes each original, but only after the new `.pmhf` has been decrypted again and its SHA-256 matches the original, and the original has not changed in the meantime. Files that were already encrypted (same name, size and modified time) are skipped on later runs.
+> ⚠️ This is a prototype that has not had an independent security audit. **Keep a backup of your original files** until you have tested it thoroughly. A forgotten password means lost data; there is no recovery.
 
-6. **Export** (logged in): the ⋮ menu of an encrypted item, the watch page, or selection mode decrypts files back to ordinary files, with their original name and modified time, into the subfolder they were encrypted from. It runs as a background job. Existing files are never overwritten (a clash gets " (1)"), and an identical file that is already there is skipped. An optional checkbox deletes each `.pvf` only after the exported file has been read back and its SHA-256 matches.
-7. **Rename** (⋮ menu of a card or the watch page → "Đổi tên"): only the part before the extension can be changed. For an encrypted item, the name inside its encrypted metadata is changed (the `.pmhf` file keeps its random name; export then uses the new name); its likes and playlists stay attached because its key comes from the original file. For an unencrypted item, the file itself is renamed in its folder (never overwriting another file; needs no login), and this user's likes, views and playlist entries (plus the guest data's) move to the new name.
-8. **Folders** (logged in): the sidebar tree lists every subfolder of the library, empty ones included. The + button next to "Thư mục" creates a folder at the top level; hovering a folder shows buttons to create a subfolder, rename it, or delete it. Renaming changes the folder on disk and the album stored in each encrypted file that came from it (and from its subfolders), so export puts them in the renamed folder. A folder can only be deleted when it holds nothing at all: no media, encrypted or not, and no other file, even hidden; only empty folders are ever removed. Names used by the vault folder are refused.
-9. **Move** (logged in; ⋮ menu → "Di chuyển đến thư mục…", or "Di chuyển" in selection mode): moves files to another folder of the library. Plain files are moved on disk; encrypted files stay in the vault and get the new folder as their album. Name clashes in the destination (any file there, or an encrypted file already shown there; case-insensitive) are checked for every file before anything moves; the dialog then offers to add a suffix (`x (1).jpg`) or to type new names. Likes, views and playlists follow a plain file whose name changed.
-10. **Mini player**: leaving the watch page (Esc, the close/back button, the sidebar…) while a video or audio file is playing keeps it playing in a small window in the bottom-right corner of the home page, like YouTube. It is the same player, so playback does not restart. The window has prev/play/next and the progress bar; its title or the expand button reopens the watch page, × closes it. Opening another file replaces it; at the end, auto-next continues inside the mini player. Keyboard shortcuts stay with the home page while it is shown.
-11. **Likes, views and playlists**: everyone, logged in or not, can like items, has a view count/history, and can make playlists. The chips above the grid filter by them (Đã thích, Xem gần đây, Chưa xem, Xem nhiều, one chip per playlist). The data is kept per user in `%APPDATA%\PrivateVault\userdata\<opaque>.pvu` (override with `PVAULT_DATA_DIR`), encrypted with AES-256-GCM. The key comes from scrypt over the username + password, and the file name comes from that key, so the folder reveals neither usernames nor whose file is whose. Items are identified by the original name + size + modified time, so likes and playlists survive encrypting and exporting a file. Without logging in, the same features use one shared, **unencrypted** `guest.json` in the same folder. It only ever refers to unencrypted media, and logged-in activity never goes into it.
+The UI is in Vietnamese. Labels are quoted below as they appear in the app, with an English translation.
 
-When a folder is opened, encrypted files are read from both the folder itself and its vault subfolder. Folders created with 0.2.0 (`.pvf` directly in the folder, no subfolder) keep receiving new files directly until a vault folder name is set.
+---
 
-**Vault folder name and `.pmhf` extension.** New encrypted files are named `<random-id>.pmhf` (earlier versions used `.pvf`; both are read). The vault subfolder is called `hfdata` (`PrivateVault` before; such folders are still recognised and renamed to `hfdata` when a logged-in user who has not chosen a name opens the library) until the user picks an inconspicuous name in the account menu ("Thư mục kho"). The name is stored in the user's encrypted data, so it is not readable in plain text on disk, and it is the same for every library:
-- The open library's vault is renamed right away. Other libraries are migrated the next time a logged-in user opens them: the folder is renamed and any `.pvf` files in it (other users' too) are renamed to `.pmhf`. Guests never rename anything.
-- The vault subfolder is recognised by its files' header (`PVFILE01`), not by its name, so renaming it by hand in Explorer loses nothing: the app finds it and renames it back to the chosen name.
-- A name that is already used in the library is refused: any file or folder at the top level, or a folder anywhere below it (case-insensitive). Reserved Windows names (`CON`, `NUL`…), `$…` names and names ending in a dot or space are rejected too. If the chosen name is taken in a library opened later, that vault keeps its current name and the app says so.
-- A folder that is open in Explorer, or a video that is playing, can block the rename; the app then asks to stop it and retry.
+## Contents
 
-Notes:
-- The first import into a folder with no encrypted files asks you to retype the password, so a typo does not lock new files behind an unknown password.
-- If a folder has `.pvf` files but none open with your password, import is blocked and a warning is shown.
-- `.pvf` files are self-contained: they can be copied, renamed or moved to another folder and still open with the same password.
-- Deleting a file in the app deletes its `.pvf` from disk (normal OS delete, not secure erase).
+1. [Requirements](#requirements)
+2. [Running the app](#running-the-app)
+3. [Building the Windows EXE](#building-the-windows-exe)
+4. [Remote access over Tailscale](#remote-access-over-tailscale)
+5. [User guide](#user-guide)
+6. [Feature list](#feature-list)
+7. [Vault folders and how encrypted files are found](#vault-folders-and-how-encrypted-files-are-found)
+8. [User data](#user-data)
+9. [Environment variables](#environment-variables)
+10. [File format](#file-format)
+11. [Security and limitations](#security-and-limitations)
+12. [Source layout](#source-layout)
 
-## File format (.pvf v2)
-
-An 80-byte plaintext header: magic `PVFILE01`, version, scrypt N/r/p, 16-byte random salt, 16-byte random file ID, chunk size, metadata length and offset.
-
-Content is split into 4 MiB chunks, each stored as `nonce(12) || ciphertext || GCM-tag(16)` with AES-256-GCM; chunk AAD binds the file ID and chunk index. The metadata (original name, MIME type, size, date) is an encrypted JSON record at the end of the file whose AAD is the full header, so the header cannot be altered without detection. The key is derived with scrypt (N=2^17, r=8, p=1) from `"PVF-USER-v2" || u32le(len(username)) || username || password` and the file's random 16-byte salt, so the username acts as a second, per-user salt: two users with the same password get different keys. Version 1 files (key from the password alone, made before usernames existed) are still opened with the matching password; new files are always v2. New imports reuse the salt of existing files in the folder so opening a folder needs only one key derivation.
-
-Files are written to `<id>.pvf.part`, fsynced, then renamed, so an interrupted import never leaves a half-written `.pvf`.
-
-Renaming an encrypted file rewrites only the metadata record and the header (meta length, plus a rewrite counter in reserved bytes 72-75). The old header and record are first saved with a SHA-256 checksum to `<file>.pvmeta` and fsynced; the new record is fsynced before the new header is written. When a folder is opened, any leftover `.pvmeta` is resolved without a key: if the header on disk is still the old one, the old record is put back; otherwise the journal is removed.
+---
 
 ## Requirements
 
 - Windows 10/11
-- Node.js 22 LTS or newer
-- npm
+- [Node.js](https://nodejs.org) 22 LTS or newer (with npm). Only needed to run from source or to build; people who just use `PrivateVault.exe` do not need it.
+- A recent Chrome or Edge
+- (Optional) [Tailscale](https://tailscale.com) to watch from your phone
 
-## Run from source (development)
+## Running the app
+
+### Option 1: run the EXE (end users)
+
+Double-click `release\PrivateVault.exe`. A console window opens (that is the server, **do not close it** while using the app) and the default browser opens `http://127.0.0.1:43127`.
+
+To quit, close the console window (or press Ctrl+C in it).
+
+### Option 2: from source, development mode
 
 ```powershell
 npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. The frontend proxies API requests to the local backend at `127.0.0.1:43127`.
+Or double-click `START-DEV.bat` (runs `npm install` the first time).
 
-## Build Windows EXE
+This runs, side by side:
+- the Vite dev server at `http://127.0.0.1:5173` (hot reload). **Open this address.**
+- the API server at `127.0.0.1:43127` (`node server/index.cjs --dev`). Vite proxies `/api` requests to it.
+
+### Option 3: from source, production build (no EXE)
+
+```powershell
+npm install
+npm run build      # builds the UI into dist/
+npm start          # runs the server only, serving dist/ at http://127.0.0.1:43127
+```
+
+Or `node launcher.cjs`: same as `npm start`, but it waits until the server is ready and then opens the browser. This is what the EXE bundles.
+
+### npm scripts
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Vite (5173) + server in dev mode |
+| `npm run build` | Builds the UI into `dist/` |
+| `npm start` | Runs the server, serving `dist/` on port 43127 |
+| `npm run start:remote` | Launcher + remote access through Tailscale |
+| `npm run build:win` | Builds the UI, then packages `release/PrivateVault.exe` |
+
+## Building the Windows EXE
 
 ```powershell
 npm install
 npm run build:win
 ```
 
-The build script creates `release/PrivateVault.exe` using `@yao-pkg/pkg` and bundles the production `dist` assets. The EXE starts the Node server and opens the default browser at `http://127.0.0.1:43127`.
+Or double-click `BUILD-WINDOWS.bat`.
 
-For an initial release, test the EXE on a clean Windows machine. Antivirus products may flag unsigned self-contained executables; code signing is recommended before distribution.
+The result is `release\PrivateVault.exe`, a self-contained executable (Node 22 x64 + server + the UI from `dist/`) packaged with [`@yao-pkg/pkg`](https://github.com/yao-pkg/pkg). Copy it to another machine and run it; Node does not need to be installed there.
 
-## Xem từ xa (Tailscale)
+Command-line options:
+- `PrivateVault.exe`: start and open the browser.
+- `PrivateVault.exe --remote`: the same, and also turn on Tailscale Serve (see below).
 
-Xem thư viện từ điện thoại/laptop của chính bạn qua HTTPS mà không mở cổng nào ra Internet. Server vẫn chỉ nghe trên `127.0.0.1`; [Tailscale Serve](https://tailscale.com/kb/1312/serve) nhận kết nối HTTPS từ các thiết bị trong tailnet của bạn rồi chuyển về server.
+Before distributing:
+- Test the EXE on a clean Windows machine before trusting important data to it.
+- Antivirus products may flag unsigned self-contained executables. Code signing is recommended.
+- Port `43127` is fixed. If it is already taken (for example by another running copy), startup fails.
 
-1. Cài Tailscale trên PC và trên điện thoại, đăng nhập **cùng một tài khoản**. Trong trang quản trị Tailscale, bật **MagicDNS** và **HTTPS Certificates** (DNS → HTTPS Certificates).
-2. Trên PC chạy `START-REMOTE.bat` (hoặc `PrivateVault.exe --remote`, hoặc `npm run start:remote`). Launcher tự chạy `tailscale serve --bg 43127` và in ra địa chỉ dạng `https://<tên-máy>.<tailnet>.ts.net`.
-3. Mở địa chỉ đó trên điện thoại và đăng nhập như bình thường.
+## Remote access over Tailscale
 
-Tắt truy cập từ xa: `tailscale serve reset`.
+Watch your library from **your own** phone or laptop over HTTPS without opening any port to the Internet. The server still listens only on `127.0.0.1`; [Tailscale Serve](https://tailscale.com/kb/1312/serve) accepts HTTPS connections from devices in your tailnet and forwards them to the server.
 
-Tuỳ chọn (biến môi trường):
-- `PVAULT_REMOTE_HOSTS=a.tail1234.ts.net,...`: khai báo host thủ công (không cần `--remote` tự dò).
-- `PVAULT_REMOTE_USERS=ban@example.com`: chỉ nhận request từ xa của các tài khoản tailnet này (dựa vào header `Tailscale-User-Login`). Hữu ích nếu bạn share máy cho người khác trong tailnet.
+1. Install Tailscale on the PC and on the phone, and sign in with the **same account** on both. In the Tailscale admin console, enable **MagicDNS** and **HTTPS Certificates** (DNS → HTTPS Certificates).
+2. On the PC, run `START-REMOTE.bat` (it uses `release\PrivateVault.exe --remote` if it has been built; otherwise it builds the UI and runs `node launcher.cjs --remote`), or `npm run start:remote`. The launcher runs `tailscale serve --bg 43127` and prints an address like `https://<machine>.<tailnet>.ts.net`.
+3. Open that address on the phone and log in as usual. You can "Add to Home Screen" to use it like an app (a manifest and icons are included).
 
-Lưu ý:
-- Mỗi thiết bị (mỗi trình duyệt) có **phiên đăng nhập riêng**: đăng nhập trên PC không mở khoá điện thoại và ngược lại; đăng xuất, tự khoá và thư mục đang mở cũng chỉ áp dụng cho thiết bị đó. Lượt thích, lịch sử xem, playlist và thiết lập của cùng một người dùng vẫn chung giữa các thiết bị.
-- Mỗi lúc chỉ chạy một tác vụ mã hoá/xuất hàng loạt trên cả máy; trong lúc đó, mọi thiết bị đều không đổi tên/di chuyển được file và thư mục. File mà thiết bị khác vừa thêm, đổi tên hay di chuyển chỉ hiện ra sau khi **quét lại** thư mục.
-- Ô chọn thư mục nhận đường dẫn trên **PC** (vd. `E:\...`), kể cả khi thao tác từ điện thoại.
-- Safari/iPhone không phát `.mkv`; một số `.mov`/HEVC chỉ phát trên một số thiết bị.
-- Tốc độ phụ thuộc upload của mạng nhà. Tailscale thường nối P2P trực tiếp; nếu phải đi qua relay (DERP) sẽ chậm hơn.
+To turn remote access off: `tailscale serve reset`.
 
-## Important limitations of this MVP
+Notes:
+- Each device (each browser) has its **own session**: logging in on the PC does not unlock the phone and vice versa; logout, auto-lock and the open folder also apply to that device only. Likes, history, playlists and settings of the same user are still shared across devices.
+- The folder field takes a path on the **PC** (e.g. `E:\...`), even when used from the phone.
+- Only one bulk encrypt/export job runs at a time on the whole computer; while it runs, no device can rename or move files and folders. Files that another device has just added, renamed or moved show up only after a **rescan**.
+- Safari/iPhone does not play `.mkv`; some `.mov`/HEVC files play only on some devices.
+- Speed depends on your home connection's upload speed. Tailscale usually connects peer-to-peer; going through a relay (DERP) is slower.
 
-This is a development prototype, not yet an audited security product.
+---
 
-- The MVP has no recovery key, password reset, or multi-user support. Losing the password means losing access.
-- Auto logout: the server logs out after the idle time chosen in the account menu (default 15 minutes; 5 min to 2 h, or never). It also logs out about 3 minutes after the last open PrivateVault page stops sending its 30-second heartbeat, i.e. all tabs were closed. Each device (browser) has its own session, so these rules apply per device; a device unused for 12 hours is forgotten. Real requests, user input and a playing video count as activity, and a running encrypt/export job is never interrupted. After an automatic logout the same folder stays open view-only.
-- While logged in, the server keeps the password in memory (so it can open files encrypted with different salts); locking wipes that buffer, but JavaScript string copies may linger until garbage collection.
+## User guide
+
+### 1. Choose a library folder
+
+On the start screen, type an absolute path (e.g. `D:\Photos`) or click **Duyệt…** (Browse…) to pick one with the built-in folder browser (it can also create folders), then **Chọn thư mục này** (Choose this folder).
+
+The app scans this folder **and all its subfolders** for:
+- ordinary (unencrypted) images, videos and audio at any depth;
+- encrypted `.pmhf` files in this folder's vault **and in every vault folder deeper down** (e.g. choosing `D:\` still shows files from `D:\Photos\Travel\hfdata`), as long as they open with the logged-in account.
+
+To switch folders, click the folder name in the top bar. To rescan, use the ⟳ button.
+
+### 2. Log in (optional)
+
+Click **Đăng nhập** (Log in) in the top-right corner and enter a **username + password** (at least 12 characters).
+
+- **Not logged in (guest)**: only ordinary files are shown; encrypted files are not even opened; encryption, import and folder management are disabled.
+- **Logged in**: every file encrypted with this account is shown too, and all encryption features are available.
+- Usernames are case-insensitive, trimmed, and **never stored** in the encrypted files.
+- There is no "sign up" step: a new username + password pair is simply a new, empty vault. The first time you encrypt into a folder that has none of your files yet, the app asks you to **retype the password**, so a typo does not lock files behind an unknown password.
+- Files encrypted by another account are completely hidden (the app does not even say how many there are).
+- **Đăng xuất** (Log out, in the account menu) wipes the password and keys from memory and keeps the current folder open, view-only.
+
+### 3. Browsing
+
+- **Sidebar**: filter by *Tất cả / Video / Ảnh / Âm thanh* (All / Video / Images / Audio); the encryption status bar (click the green/grey part to show only encrypted/unencrypted files); the library's **folder tree**.
+- **Chips above the grid** (logged in): *Tất cả* (All), *Đã thích* (Liked), *Xem gần đây* (Recently watched), *Chưa xem* (Unwatched), *Xem nhiều* (Most watched), one chip per playlist, and **+ Playlist**.
+- **Sort**: newest, oldest, name A–Z, largest, random (with a reshuffle button).
+- **Group**: none, by date (Today, Yesterday, Last week… like File Explorer), or by folder. Remembered per browser.
+- **Search** by name in the top bar.
+- Click a folder name (on a card or in the tree) to open its **folder page**, like a YouTube channel page, with breadcrumbs and subfolders.
+- Encrypted files carry a lock badge. An ordinary file that already has an encrypted copy is shown only once.
+
+### 4. Viewing, watching, listening
+
+Click a card to open the watch page:
+- **Video/audio**: a custom player with frame previews on the scrubber, playback speed, loop, auto-next, theater mode, fullscreen and picture-in-picture. An "Up next" list sits alongside.
+- **Images**: zoom with the mouse wheel or a pinch around the pointer, drag to pan. HEIC/HEIF is supported.
+- **Description**: what the file itself records (camera, lens, exposure, date taken, GPS; duration, resolution, codecs, bitrate, artist/album tags…). "Thông tin chi tiết" (Details) expands the full list.
+- **Mini player**: leaving the watch page while a video or song is playing (Esc, the back button…) keeps it playing in a small window in the bottom-right corner, without restarting.
+
+Player shortcuts:
+
+| Key | Action |
+|---|---|
+| `Space` / `K` | Play / pause |
+| `J` / `L` | Back / forward 10 s |
+| `←` / `→` | Back / forward 5 s (images: previous / next) |
+| `↑` / `↓` | Volume up / down |
+| `M` | Mute |
+| `F` | Fullscreen |
+| `T` | Theater mode |
+| `I` | Picture-in-picture |
+| `Shift+N` / `Shift+P` | Next / previous file |
+| `>` / `<` | Faster / slower |
+| `.` / `,` | When paused: one frame forward / back |
+| `Home` / `End` | Start / end |
+| `+` / `-` / `0` | (Images) zoom in / out / reset |
+| `Esc` | Leave the watch page |
+
+On a phone: tap to show the controls, double-tap either side to seek 10 s, swipe between images, drag the player down to minimise it.
+
+### 5. Encrypting files
+
+Requires login. Three ways:
+- **Thêm file từ máy và mã hóa** (Add files and encrypt, in the account menu): pick files on the device running the browser; they are uploaded and encrypted straight into the vault. The originals are not touched.
+- **Mã hóa tất cả file thường** (Encrypt all plain files, in the account menu or the suggestion card on the home page): encrypts every ordinary image/video/audio file in the folder and its subfolders as a background job with progress and cancel.
+- **Selection mode**: ⋮ on a card → *Chọn* (Select), hold Shift to select a range, then click **Mã hóa** (Encrypt).
+
+The optional **delete originals** checkbox deletes an original only after the new `.pmhf` has been decrypted again and its SHA-256 matches, and the original has not changed in the meantime. Files that were already encrypted (same name + size + modified time) are skipped on later runs.
+
+### 6. Exporting (decrypting)
+
+⋮ on an encrypted file, the watch page, or selection mode → **Xuất** (Export). Files are decrypted with their original name and modified time into the subfolder they were encrypted from. Nothing is ever overwritten (a clash gets ` (1)`), and an identical file that is already there is skipped. The optional delete checkbox removes a `.pmhf` only after the exported file has been read back and its SHA-256 matches.
+
+### 7. Managing files and folders
+
+- **Rename a file** (⋮ → *Đổi tên*): only the part before the extension can change. Encrypted: the name inside the encrypted metadata changes (the `.pmhf` keeps its random name). Plain: the file is renamed on disk, never overwriting another file; likes, history and playlists follow it.
+- **Move** (⋮ → *Di chuyển đến thư mục…*, or *Di chuyển* in selection mode): plain files are moved on disk; encrypted files stay in the vault and only the folder (album) in their metadata changes. Name clashes are checked before anything moves; the app then offers a ` (1)` suffix or lets you type new names.
+- **Folders** (sidebar tree, logged in): the **+** next to "Thư mục" (Folders) creates a top-level folder; hovering a folder shows buttons to create a subfolder, rename it or delete it. Renaming changes the folder on disk and the album of the encrypted files that belong to it. Only **completely empty** folders can be deleted (no media and no other file, not even hidden ones).
+- **Delete** encrypted files (⋮, or *Xóa* in selection mode): the `.pmhf` is deleted from disk (a normal OS delete, not a secure erase).
+
+### 8. Likes, history, playlists
+
+Available to everyone, guests included: likes (♥), watch history and view counts, playlists (⋮ → *Lưu vào playlist*, Save to playlist). Logged-in users' data is encrypted separately (see [User data](#user-data)). Files are identified by original name + size + modified time, so likes and playlists survive encrypting and exporting a file.
+
+### 9. Account menu
+
+- **Theme**: light / dark.
+- **Auto-lock** after 5 minutes to 2 hours of inactivity, or never (default 15 minutes).
+- **Thư mục kho** (Vault folder): give the vault folder an inconspicuous name (see below).
+- **Add files and encrypt**, **Encrypt all plain files**.
+- **Log out**.
+
+---
+
+## Feature list
+
+**Encryption and security**
+- AES-256-GCM in 4 MiB chunks; keys derived with scrypt from username + password + a random salt.
+- Every encrypted file is self-contained: it can be copied, renamed or moved elsewhere and still opens.
+- Several users can share one folder; each sees only their own files.
+- Safe writes (`.part` + fsync + rename); renames are journaled to `.pvmeta`, and an interrupted rename is finished or undone on the next scan.
+- Thumbnails, previews and decrypted data are kept in memory only, never written to disk.
+- Auto logout after inactivity or once every tab is closed; one session per device.
+
+**Library**
+- Images: JPEG, PNG, GIF, WebP, AVIF, BMP, HEIC/HEIF.
+- Video: MP4, M4V, WebM, OGV, MOV, MKV.
+- Audio: MP3, M4A, AAC, WAV, FLAC, OGG/OGA, Opus, WEBA.
+- Recursive scan of both ordinary files and vault folders at any depth.
+- Filter by type, encryption status and folder; search; sort; group by date or folder.
+- Fast thumbnails (the JPEG's embedded EXIF preview, decoding in Web Workers, on-screen cards first).
+- The grid loads in pages as you scroll and restores its scroll position on Back.
+
+**Viewing**
+- YouTube-style video/audio player with keyboard shortcuts, scrubber previews, auto-next and a mini player.
+- Image viewer with zoom/pan; HEIC decoded in hardware (WebCodecs) when available, otherwise with libheif WASM.
+- EXIF/XMP and media tags shown; the server reads (and decrypts) only the parts of a file that hold metadata.
+
+**Management**
+- Encrypt single files, a selection, or everything (background job, cancellable).
+- Export (decrypt) back to the original folder.
+- Rename, move and delete files; create, rename and delete folders.
+- Likes, history, playlists.
+
+**Devices**
+- Phone layout (bottom navigation, bottom-sheet menus, touch gestures).
+- Secure remote access through Tailscale Serve.
+- Light and dark themes.
+
+---
+
+## Vault folders and how encrypted files are found
+
+New encrypted files go to a **vault folder** directly inside the open folder, named `hfdata` by default, each file named `<random-id>.pmhf`.
+
+**When a folder is opened, encrypted files are read from:**
+- `.pmhf`/`.pvf` files directly in that folder (the 0.2.0 layout);
+- its vault folder: the subfolder whose files carry the PrivateVault header (`PVFILE01`). It is **recognised by content, not by name**;
+- **every vault folder deeper in the tree**. Their files' album is taken relative to the vault's parent folder: for example, with `A` open, a file in `A/B/hfdata` whose album is `C` appears in folder `B/C`. These vault folders are not shown in the folder tree.
+
+New encryptions and imports always go to the vault of the folder that is **open**, never to a nested vault.
+
+**Naming the vault folder** (account menu → *Thư mục kho*): pick an ordinary-looking name. It is stored in the user's encrypted data (not readable on disk) and is the same for every library:
+- The open library's vault is renamed right away. Other libraries are migrated the next time they are opened (only the library's own, top-level vault): the folder is renamed, and old `.pvf` files in it (every user's) get the `.pmhf` extension. Guests never rename anything.
+- Renaming the vault by hand in Explorer loses nothing: the app still finds it and renames it back to the chosen name.
+- A `PrivateVault` folder (the old default name) is still recognised, and renamed to `hfdata` for users who have not chosen a name.
+- A name already used in the library is refused (any file or folder at the top level, or a folder anywhere below it, case-insensitive), as are reserved Windows names (`CON`, `NUL`…), names starting with `$`, and names ending in a dot or space.
+- A vault folder open in Explorer, or a video playing from it, can block the rename; the app then asks you to stop it and retry.
+
+A 0.2.0-style library (`.pvf` directly in the folder, no subfolder) keeps receiving new files directly until a vault folder name is set.
+
+## User data
+
+- Logged-in users: `%APPDATA%\PrivateVault\userdata\<opaque-name>.pvu`, encrypted with AES-256-GCM under a scrypt key from username + password. The file name is also derived from that key, so the folder reveals neither usernames nor whose file is whose. It holds likes, watch history, playlists and settings (theme, auto-lock time, vault folder name).
+- Guests: one shared, **unencrypted** `guest.json` in the same folder. It only ever refers to unencrypted media; logged-in activity never goes into it.
+- Change the location with the `PVAULT_DATA_DIR` environment variable.
+
+## Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PVAULT_DATA_DIR` | `%APPDATA%\PrivateVault\userdata` | Where user data is stored |
+| `PVAULT_PORT` | `43127` | Server port when running `node server/index.cjs` directly (the launcher/EXE always uses 43127, and the Vite dev proxy targets 43127) |
+| `PVAULT_IDLE_MS` | 15 min | Default auto-lock time for a session with no setting of its own |
+| `PVAULT_PAGE_TIMEOUT_MS` | 3 min | Log out this long after no tab has sent a heartbeat |
+| `PVAULT_WATCHDOG_MS` | 15 s | How often auto-lock is checked |
+| `PVAULT_DEVICE_TTL_MS` | 12 h | Forget a device after this long unused |
+| `PVAULT_REMOTE_HOSTS` | | Tailscale host names to accept (`a.tail1234.ts.net,...`), without `--remote` auto-detection |
+| `PVAULT_REMOTE_USERS` | | Accept remote requests only from these tailnet logins (`Tailscale-User-Login` header) |
+
+Example (PowerShell): `$env:PVAULT_DATA_DIR = 'E:\pvdata'; npm start`
+
+## File format
+
+**Header**: 80 bytes, plaintext: magic `PVFILE01`, version, scrypt N/r/p, 16-byte random salt, 16-byte random file ID, chunk size, metadata length and offset.
+
+**Content** is split into 4 MiB chunks, each stored as `nonce(12) || ciphertext || GCM-tag(16)` with AES-256-GCM; each chunk's AAD binds the file ID and chunk index. **Metadata** (original name, MIME type, size, date, album, source file info) is an encrypted JSON record at the end of the file whose AAD is the full header, so the header cannot be altered without detection.
+
+**Key**: scrypt (N=2^17, r=8, p=1) over `"PVF-USER-v2" || u32le(len(username)) || username || password` with the file's 16-byte salt. The username acts as a second, per-user salt, so two users with the same password get different keys. Version 1 files (key from the password alone) still open; new files are always v2. New files reuse the salt of existing files in the folder, so opening a folder needs only one key derivation.
+
+**Safe writes**: files are written to `<id>.pmhf.part`, fsynced, then renamed, so an interrupted import never leaves a half-written file.
+
+**Rename / album change** rewrites only the metadata record and the header (metadata length, plus a rewrite counter in bytes 72-75). The old header and record are first saved to `<file>.pvmeta` with a SHA-256 checksum and fsynced; the new record is fsynced before the new header is written. When a folder is opened, any leftover `.pvmeta` is resolved without a key: if the header on disk is still the old one, the old record is put back; otherwise the journal is removed.
+
+## Security and limitations
+
+This is a prototype, not an audited security product.
+
+- There is no recovery key or password reset. **Losing the password means losing the data.**
+- Auto logout happens after the chosen idle time, and about 3 minutes after the last open PrivateVault page stops sending its heartbeat (all tabs closed). It applies per device. Real interaction and a playing video count as activity; a running encrypt/export job is never interrupted. After an automatic logout the same folder stays open, view-only.
+- While logged in, the server keeps the password in memory (so it can open files with different salts). Locking wipes that buffer, but JavaScript string copies may linger until garbage collection.
 - File names and contents are hidden, but the number of files and their approximate sizes are visible to anyone who can see the folder.
-- The browser can retain decoded pixels, media buffers, or OS-level display artifacts while unlocked. Locking cannot guarantee forensic erasure of all RAM or GPU caches.
-- The server binds only to IPv4 loopback. API requests require an allowed Origin/Host plus a random per-device token, which is only accepted together with that device's HttpOnly, SameSite=Strict cookie. Keep the app updated and do not expose the port through a proxy or firewall rule other than Tailscale Serve to your own tailnet (see "Xem từ xa").
-- The launcher currently uses the fixed port `43127`; if that port is already occupied, startup fails. A later iteration should choose an available loopback port and pass it to the UI securely.
-- The EXE build has not been executed on Windows in this environment. Build it on Windows and test before trusting important data.
-- Always keep a separate backup of the original photos/videos until the format and recovery workflow have been thoroughly tested.
+- The browser may retain decoded pixels, media buffers or OS-level display artifacts. Locking cannot guarantee that RAM or GPU caches are wiped.
+- The server binds only to IPv4 loopback. API requests need an allowed Origin/Host plus a random per-device token, which is accepted only together with that device's HttpOnly, SameSite=Strict cookie. Do not expose the port through any proxy or firewall rule other than Tailscale Serve to your own tailnet.
+- Port 43127 is fixed; if it is taken, the app cannot start.
+- Each time a library is opened, the app walks its whole folder tree; very large folders (more than about 200,000 entries) are refused. Choose a smaller folder in that case.
+- Deleting a file is a normal delete, not a secure erase.
 
-## Development notes
+The cryptographic primitives come from Node.js `crypto`; no cipher is implemented by hand. The format, key handling, chunking and streaming code are custom and should be reviewed independently before storing irreplaceable data.
 
-The cryptographic primitives come from Node.js `crypto`; no custom cipher is implemented. The format, key handling, chunking, and streaming code are custom and should receive independent review before storing irreplaceable data.
+## Source layout
+
+```
+launcher.cjs          EXE entry point: starts the server, opens the browser, --remote
+server/
+  index.cjs           Express server: sessions, folder scanning, file/folder API, background jobs
+  pvfile.cjs          The .pmhf format: encryption/decryption, ranged streaming, metadata rewrite
+  userdata.cjs        Encrypted user data (.pvu) and guest.json
+  mediainfo.cjs       EXIF/XMP and media tag reader
+  exifthumb.cjs       Embedded JPEG thumbnail extraction
+  remote.cjs          Tailscale integration
+  vault.cjs           Old vault format (PVAULT01), not used by the server
+src/
+  App.vue             Main UI (grid, sidebar, dialogs)
+  components/         WatchPage, VideoPlayer, MediaCard, FolderTree, AccountMenu, Icon
+  thumbs.js, thumb-worker.js   Thumbnail generation in Web Workers
+  heic*.js, heif-parse.js      HEIC/HEIF decoding
+  phone.js, theme.js, popup.js Phone layout, light/dark theme, menus
+docs/                 Feature plans (e.g. streaming from Google Drive)
+START-DEV.bat         Run in development mode
+START-REMOTE.bat      Run with remote access
+BUILD-WINDOWS.bat     Build the EXE
+```
